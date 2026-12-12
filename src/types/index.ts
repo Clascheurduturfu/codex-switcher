@@ -122,3 +122,36 @@ export interface ImportAccountsSummary {
   imported_count: number;
   skipped_count: number;
 }
+
+// Multi-provider types (Antigravity & Claude)
+export type ExternalProvider = "antigravity" | "claude";
+export type ProviderTab = "codex" | ExternalProvider;
+
+export interface ProviderAccountInfo {
+  id: string;
+  provider: ExternalProvider;
+  name: string;
+  email: string | null;
+  plan_type: string | null;
+  is_active: boolean;
+  created_at: string;
+  last_used_at: string | null;
+}
+
+export interface ProviderAccountWithUsage extends ProviderAccountInfo {
+  usage?: UsageInfo;
+  usageLoading?: boolean;
+}
+
+export interface ProviderProcessInfo {
+  count: number;
+  background_count: number;
+  can_switch: boolean;
+  pids: number[];
+}
+
+export interface KillProviderProcessesResult {
+  targeted_count: number;
+  killed_pids: number[];
+  failed_pids: number[];
+}

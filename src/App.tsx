@@ -8,7 +8,8 @@ import { finishForceClose, type DesktopReopenPreference } from "./lib/desktopReo
 import type { CodexClosePreference } from "./lib/codexClosePreference";
 import { useForceCloseCodexProcesses } from "./hooks/useForceCloseCodexProcesses";
 import { AccountCard, AddAccountModal, UpdateChecker, WindowResizeBorders } from "./components";
-import type { AccountWithUsage, CodexProcessInfo, DockDisplayMode, UsageInfo } from "./types";
+import { ProviderTabView } from "./components/ProviderTabView";
+import type { AccountWithUsage, CodexProcessInfo, DockDisplayMode, ProviderTab, UsageInfo } from "./types";
 import {
   exportFullBackupFile,
   importFullBackupFile,
@@ -203,6 +204,7 @@ function App() {
     saveMaskedAccountIds,
   } = useAccounts();
 
+  const [activeProvider, setActiveProvider] = useState<ProviderTab>("codex");
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [isConfigModalOpen, setIsConfigModalOpen] = useState(false);
   const [configModalMode, setConfigModalMode] = useState<"slim_export" | "slim_import">(
@@ -1543,7 +1545,7 @@ function App() {
                   <h1 className="text-xl font-bold text-gray-900 dark:text-gray-100 tracking-tight">
                     Codex Switcher
                   </h1>
-                  {processInfo && (
+                  {activeProvider === "codex" && processInfo && (
                     <div className="inline-flex items-center gap-1">
                       <span
                         className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs border ${hasRunningProcesses
@@ -1576,7 +1578,7 @@ function App() {
                       )}
                     </div>
                   )}
-                  {isTauriRuntime() && processInfo && !hasRunningProcesses && (
+                  {activeProvider === "codex" && isTauriRuntime() && processInfo && !hasRunningProcesses && (
                     <button
                       onClick={handleOpenCodexApp}
                       disabled={isOpeningCodex || isCompletingForceClose || switchingId !== null}
@@ -1591,6 +1593,8 @@ function App() {
             </div>
 
             <div className="flex flex-wrap items-center gap-2 shrink-0 md:ml-4 md:w-max md:flex-nowrap md:justify-end">
+              {activeProvider === "codex" && (
+              <>
               <button
                 onClick={toggleMaskAll}
                 className="flex h-10 w-10 items-center justify-center rounded-lg bg-gray-100 text-gray-700 transition-colors hover:bg-gray-200 dark:bg-gray-800 dark:text-gray-200 dark:hover:bg-gray-700 shrink-0"
@@ -1652,6 +1656,8 @@ function App() {
                     <path d="m20 20-3.5-3.5" strokeLinecap="round" />
                   </svg>
                 </button>
+              )}
+              </>
               )}
 
               <div className="relative" ref={navMenuRef}>
@@ -1793,6 +1799,7 @@ function App() {
                   </div>
                 )}
               </div>
+              {activeProvider === "codex" && (
               <div className="relative" ref={actionsMenuRef}>
                 <button
                   onClick={() => setIsActionsMenuOpen((prev) => !prev)}
@@ -1854,13 +1861,45 @@ function App() {
                   </div>
                 )}
               </div>
+              )}
             </div>
+          </div>
+
+          {/* Provider Switcher Tabs */}
+          <div className="mt-3 flex items-center gap-1.5 border-t border-gray-100 pt-3 dark:border-gray-800">
+            {(
+              [
+                { id: "codex", label: "Codex" },
+                { id: "antigravity", label: "Antigravity" },
+                { id: "claude", label: "Claude" },
+              ] as const
+            ).map((tab) => {
+              const isSelected = activeProvider === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setActiveProvider(tab.id)}
+                  className={`rounded-lg px-3.5 py-1.5 text-sm font-medium transition-colors ${
+                    isSelected
+                      ? "bg-gray-900 text-white shadow-sm dark:bg-gray-100 dark:text-gray-900"
+                      : "text-gray-600 hover:bg-gray-100 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-gray-800 dark:hover:text-gray-100"
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
           </div>
         </div>
       </header>
 
       {/* Main Content */}
       <main className="max-w-5xl mx-auto px-6 pt-4 pb-8">
+        {activeProvider !== "codex" ? (
+          <ProviderTabView key={activeProvider} provider={activeProvider} />
+        ) : (
+        <>
         {recoveryState && (
           <SessionRecoveryPanel state={recoveryState} onDismiss={() => setRecoveryState(null)} />
         )}
@@ -2092,6 +2131,8 @@ function App() {
               </section>
             )}
           </div>
+        )}
+        </>
         )}
       </main>
 

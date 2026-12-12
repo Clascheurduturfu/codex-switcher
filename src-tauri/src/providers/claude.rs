@@ -1,0 +1,732 @@
+//! Claude auth token swapping, OAuth refresh, process control, quota & warmup
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
+use reqwest::StatusCode;
+use serde_json::{json, Value};
+
+use crate::providers::storage::{
+    load_provider_accounts, save_provider_accounts, update_provider_account_credentials,
+};
+use crate::providers::types::{
+    KillProviderProcessesResult, ProviderCredentials, ProviderKind, ProviderProcessInfo,
+    ProviderStoredAccount,
+};
+use crate::types::UsageInfo;
+
+const CLAUDE_KEYCHAIN_SERVICE: &str = "Claude Code-credentials";
+const CLAUDE_OAUTH_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
+const CLAUDE_OAUTH_TOKEN_URL: &str = "https://console.anthropic.com/v1/oauth/token";
+const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
+const CLAUDE_MESSAGES_URL: &str = "https://api.anthropic.com/v1/messages";
+const CLAUDE_OAUTH_BETA_HEADER: &str = "oauth-2025-04-20";
+const CLAUDE_USER_AGENT: &str = "claude-code/2.1.0";
+
+fn claude_credentials_file() -> Result<PathBuf> {
+    let home = dirs::home_dir().context("Could not find home directory")?;
+    Ok(home.join(".claude").join(".credentials.json"))
+}
+
+fn claude_state_file() -> Result<PathBuf> {
+    let home = dirs::home_dir().context("Could not find home directory")?;
+    Ok(home.join(".claude.json"))
+}
+
+/// Read live Claude OAuth credentials from ~/.claude/.credentials.json and macOS Keychain,
+/// returning whichever has the fresher `expiresAt` timestamp.
+pub fn read_live_credentials() -> Result<Option<(Value, Option<Value>)>> {
+    let file_oauth = read_file_oauth().ok().flatten();
+    #[cfg(target_os = "macos")]
+    let keychain_oauth = read_keychain_oauth().ok().flatten();
+    #[cfg(not(target_os = "macos"))]
+    let keychain_oauth: Option<Value> = None;
+
+    let best_oauth = match (file_oauth, keychain_oauth) {
+        (Some(f), Some(k)) => {
+            let f_exp = f.get("expiresAt").and_then(|v| v.as_i64()).unwrap_or(0);
+            let k_exp = k.get("expiresAt").and_then(|v| v.as_i64()).unwrap_or(0);
+            if k_exp > f_exp {
+                Some(k)
+            } else {
+                Some(f)
+            }
+        }
+        (Some(f), None) => Some(f),
+        (None, Some(k)) => Some(k),
+        (None, None) => None,
+    };
+
+    let Some(claude_ai_oauth) = best_oauth else {
+        return Ok(None);
+    };
+
+    let oauth_account = read_claude_json_oauth_account().ok().flatten();
+    Ok(Some((claude_ai_oauth, oauth_account)))
+}
+
+fn read_file_oauth() -> Result<Option<Value>> {
+    let path = claude_credentials_file()?;
+    if !path.exists() {
+        return Ok(None);
+    }
+    let content = fs::read_to_string(&path)?;
+    let parsed: Value = serde_json::from_str(&content)?;
+    Ok(parsed.get("claudeAiOauth").cloned())
+}
+
+#[cfg(target_os = "macos")]
+fn read_keychain_oauth() -> Result<Option<Value>> {
+    let output = Command::new("security")
+        .args(["find-generic-password", "-s", CLAUDE_KEYCHAIN_SERVICE, "-w"])
+        .output()?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let parsed: Value = serde_json::from_str(&raw)?;
+    Ok(parsed.get("claudeAiOauth").cloned())
+}
+
+fn read_claude_json_oauth_account() -> Result<Option<Value>> {
+    let path = claude_state_file()?;
+    if !path.exists() {
+        return Ok(None);
+    }
+    let content = fs::read_to_string(&path)?;
+    let parsed: Value = serde_json::from_str(&content)?;
+    Ok(parsed.get("oauthAccount").cloned())
+}
+
+/// Write Claude credentials to ~/.claude/.credentials.json, macOS Keychain, and ~/.claude.json.
+pub fn write_live_credentials(
+    claude_ai_oauth: &Value,
+    oauth_account: Option<&Value>,
+) -> Result<()> {
+    // 1) Update ~/.claude/.credentials.json (preserving any other keys like mcpOAuth)
+    let cred_path = claude_credentials_file()?;
+    if let Some(parent) = cred_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut file_root = if cred_path.exists() {
+        fs::read_to_string(&cred_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .filter(|v| v.is_object())
+            .unwrap_or_else(|| json!({}))
+    } else {
+        json!({})
+    };
+    if let Some(obj) = file_root.as_object_mut() {
+        obj.insert("claudeAiOauth".to_string(), claude_ai_oauth.clone());
+    }
+    fs::write(&cred_path, serde_json::to_string_pretty(&file_root)?)
+        .with_context(|| format!("Failed to write {}", cred_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&cred_path, fs::Permissions::from_mode(0o600))?;
+    }
+
+    // 2) Update macOS Keychain "Claude Code-credentials" (preserving any mcpOAuth key)
+    #[cfg(target_os = "macos")]
+    {
+        let mut kc_root = Command::new("security")
+            .args(["find-generic-password", "-s", CLAUDE_KEYCHAIN_SERVICE, "-w"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
+            .filter(|v| v.is_object())
+            .unwrap_or_else(|| json!({}));
+        if let Some(obj) = kc_root.as_object_mut() {
+            obj.insert("claudeAiOauth".to_string(), claude_ai_oauth.clone());
+        }
+        let kc_payload = serde_json::to_string(&kc_root)?;
+        let acct = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
+        let status = Command::new("security")
+            .args([
+                "add-generic-password",
+                "-U",
+                "-s",
+                CLAUDE_KEYCHAIN_SERVICE,
+                "-a",
+                &acct,
+                "-w",
+                &kc_payload,
+            ])
+            .status()
+            .context("Failed to update Claude Keychain entry")?;
+        if !status.success() {
+            anyhow::bail!("macOS Keychain update for Claude failed");
+        }
+    }
+
+    // 3) Update oauthAccount inside ~/.claude.json if available
+    if let Some(acct_val) = oauth_account {
+        let state_path = claude_state_file()?;
+        if state_path.exists() {
+            if let Ok(content) = fs::read_to_string(&state_path) {
+                if let Ok(mut root) = serde_json::from_str::<Value>(&content) {
+                    if let Some(obj) = root.as_object_mut() {
+                        obj.insert("oauthAccount".to_string(), acct_val.clone());
+                        let tmp = state_path.with_extension("json.tmp");
+                        if fs::write(&tmp, serde_json::to_string_pretty(&root)?).is_ok() {
+                            let _ = fs::rename(&tmp, &state_path);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+pub fn extract_email(oauth_account: Option<&Value>) -> Option<String> {
+    oauth_account
+        .and_then(|v| v.get("emailAddress"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn extract_plan(claude_ai_oauth: &Value) -> Option<String> {
+    claude_ai_oauth
+        .get("subscriptionType")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn import_current_account(name: String) -> Result<ProviderStoredAccount> {
+    let (claude_ai_oauth, oauth_account) = read_live_credentials()?
+        .context("No active Claude Code login found in ~/.claude/.credentials.json or Keychain")?;
+    if claude_ai_oauth
+        .get("accessToken")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .is_none()
+    {
+        anyhow::bail!("Active Claude credentials do not contain an accessToken");
+    }
+
+    let email = extract_email(oauth_account.as_ref());
+    let plan_type = extract_plan(&claude_ai_oauth);
+
+    Ok(ProviderStoredAccount::new(
+        ProviderKind::Claude,
+        name,
+        email,
+        plan_type,
+        ProviderCredentials::Claude {
+            claude_ai_oauth,
+            oauth_account,
+        },
+    ))
+}
+
+pub fn import_from_file(path: &str, name: String) -> Result<ProviderStoredAccount> {
+    let raw = fs::read_to_string(path).with_context(|| format!("Failed to read {path}"))?;
+    let parsed: Value =
+        serde_json::from_str(raw.trim()).with_context(|| format!("Invalid JSON in {path}"))?;
+    let claude_ai_oauth = parsed
+        .get("claudeAiOauth")
+        .cloned()
+        .unwrap_or_else(|| parsed.clone());
+    if claude_ai_oauth
+        .get("accessToken")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .is_none()
+    {
+        anyhow::bail!("JSON file does not contain valid Claude OAuth credentials");
+    }
+    let oauth_account = parsed.get("oauthAccount").cloned();
+    let email = extract_email(oauth_account.as_ref());
+    let plan_type = extract_plan(&claude_ai_oauth);
+
+    Ok(ProviderStoredAccount::new(
+        ProviderKind::Claude,
+        name,
+        email,
+        plan_type,
+        ProviderCredentials::Claude {
+            claude_ai_oauth,
+            oauth_account,
+        },
+    ))
+}
+
+/// Sync any live rotated Claude tokens back into the currently active stored account.
+pub fn sync_active_account_from_live() {
+    let Ok(mut store) = load_provider_accounts(ProviderKind::Claude) else {
+        return;
+    };
+    let Some(active_id) = store.active_account_id.clone() else {
+        return;
+    };
+    let Ok(Some((live_oauth, live_account))) = read_live_credentials() else {
+        return;
+    };
+    let live_email = extract_email(live_account.as_ref()).map(|s| s.to_ascii_lowercase());
+
+    if let Some(account) = store.accounts.iter_mut().find(|a| a.id == active_id) {
+        let stored_email = account.email.as_deref().map(|s| s.to_ascii_lowercase());
+        if stored_email.is_none() || live_email.is_none() || stored_email == live_email {
+            account.credentials = ProviderCredentials::Claude {
+                claude_ai_oauth: live_oauth,
+                oauth_account: live_account.or_else(|| match &account.credentials {
+                    ProviderCredentials::Claude { oauth_account, .. } => oauth_account.clone(),
+                    _ => None,
+                }),
+            };
+            let _ = save_provider_accounts(ProviderKind::Claude, &store);
+        }
+    }
+}
+
+/// Refresh Claude OAuth tokens using the stored refreshToken and persist the updated credentials.
+async fn refresh_claude_tokens(account: &ProviderStoredAccount) -> Result<ProviderStoredAccount> {
+    let ProviderCredentials::Claude {
+        ref claude_ai_oauth,
+        ref oauth_account,
+    } = account.credentials
+    else {
+        anyhow::bail!("Invalid credential type for Claude");
+    };
+
+    let refresh_token = claude_ai_oauth
+        .get("refreshToken")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .context("No refreshToken available for Claude account")?;
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(CLAUDE_OAUTH_TOKEN_URL)
+        .header("Content-Type", "application/json")
+        .header("User-Agent", CLAUDE_USER_AGENT)
+        .json(&json!({
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token,
+            "client_id": CLAUDE_OAUTH_CLIENT_ID
+        }))
+        .send()
+        .await
+        .context("Failed to send Claude OAuth refresh request")?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        anyhow::bail!("Claude token refresh failed ({status}). Re-authenticate in Claude Code and re-import.");
+    }
+
+    let body: Value = resp.json().await.context("Invalid refresh token response")?;
+    let new_access = body
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .context("Refresh response missing access_token")?;
+    let new_refresh = body
+        .get("refresh_token")
+        .and_then(|v| v.as_str())
+        .unwrap_or(refresh_token);
+    let expires_in = body
+        .get("expires_in")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(3600);
+    let new_expires_at_ms = (Utc::now().timestamp() + expires_in) * 1000;
+
+    let mut updated_oauth = claude_ai_oauth.clone();
+    if let Some(obj) = updated_oauth.as_object_mut() {
+        obj.insert("accessToken".to_string(), json!(new_access));
+        obj.insert("refreshToken".to_string(), json!(new_refresh));
+        obj.insert("expiresAt".to_string(), json!(new_expires_at_ms));
+    }
+
+    let new_creds = ProviderCredentials::Claude {
+        claude_ai_oauth: updated_oauth.clone(),
+        oauth_account: oauth_account.clone(),
+    };
+    let updated = update_provider_account_credentials(
+        ProviderKind::Claude,
+        &account.id,
+        new_creds,
+        None,
+        extract_plan(&updated_oauth),
+    )?;
+
+    // Also mirror refreshed tokens to live storage if this account is active
+    if let Ok(store) = load_provider_accounts(ProviderKind::Claude) {
+        if store.active_account_id.as_deref() == Some(account.id.as_str()) {
+            let _ = write_live_credentials(&updated_oauth, oauth_account.as_ref());
+        }
+    }
+
+    Ok(updated)
+}
+
+async fn ensure_fresh_access_token(
+    account: &ProviderStoredAccount,
+) -> Result<(ProviderStoredAccount, String)> {
+    let ProviderCredentials::Claude {
+        ref claude_ai_oauth,
+        ..
+    } = account.credentials
+    else {
+        anyhow::bail!("Invalid credential type for Claude");
+    };
+
+    let expires_at_ms = claude_ai_oauth
+        .get("expiresAt")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let now_ms = Utc::now().timestamp_millis();
+
+    let working_account = if expires_at_ms > 0 && now_ms + 60_000 >= expires_at_ms {
+        match refresh_claude_tokens(account).await {
+            Ok(refreshed) => refreshed,
+            Err(_) => account.clone(),
+        }
+    } else {
+        account.clone()
+    };
+
+    let ProviderCredentials::Claude {
+        ref claude_ai_oauth,
+        ..
+    } = working_account.credentials
+    else {
+        anyhow::bail!("Invalid credential type for Claude");
+    };
+    let token = claude_ai_oauth
+        .get("accessToken")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .context("Missing Claude accessToken")?
+        .to_string();
+
+    Ok((working_account, token))
+}
+
+/// Fetch Claude OAuth 5h and 7d quota remaining via `GET /api/oauth/usage`.
+pub async fn get_usage(account: &ProviderStoredAccount) -> Result<UsageInfo> {
+    let (working_account, access_token) = ensure_fresh_access_token(account).await?;
+    let client = reqwest::Client::new();
+
+    let mut resp = send_usage_request(&client, &access_token).await?;
+    if resp.status() == StatusCode::UNAUTHORIZED {
+        match refresh_claude_tokens(&working_account).await {
+            Ok(refreshed) => {
+                if let ProviderCredentials::Claude {
+                    ref claude_ai_oauth,
+                    ..
+                } = refreshed.credentials
+                {
+                    if let Some(tok) = claude_ai_oauth.get("accessToken").and_then(|v| v.as_str()) {
+                        resp = send_usage_request(&client, tok).await?;
+                    }
+                }
+            }
+            Err(e) => {
+                return Ok(UsageInfo::error(account.id.clone(), e.to_string()));
+            }
+        }
+    }
+
+    let status = resp.status();
+    if !status.is_success() {
+        return Ok(UsageInfo::error(
+            account.id.clone(),
+            format!("Claude API error: {status}"),
+        ));
+    }
+
+    let body: Value = resp
+        .json()
+        .await
+        .context("Failed to parse Claude usage response")?;
+
+    let primary = body.get("five_hour");
+    let secondary = body.get("seven_day");
+
+    let parse_reset = |node: Option<&Value>| -> Option<i64> {
+        node.and_then(|n| n.get("resets_at"))
+            .and_then(|v| v.as_str())
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.timestamp())
+    };
+
+    Ok(UsageInfo {
+        account_id: account.id.clone(),
+        plan_type: working_account.plan_type.clone(),
+        primary_used_percent: primary
+            .and_then(|n| n.get("utilization"))
+            .and_then(|v| v.as_f64()),
+        primary_window_minutes: primary.map(|_| 300),
+        primary_resets_at: parse_reset(primary),
+        secondary_used_percent: secondary
+            .and_then(|n| n.get("utilization"))
+            .and_then(|v| v.as_f64()),
+        secondary_window_minutes: secondary.map(|_| 10080),
+        secondary_resets_at: parse_reset(secondary),
+        has_credits: None,
+        unlimited_credits: None,
+        credits_balance: None,
+        error: None,
+    })
+}
+
+async fn send_usage_request(
+    client: &reqwest::Client,
+    access_token: &str,
+) -> Result<reqwest::Response> {
+    client
+        .get(CLAUDE_USAGE_URL)
+        .header("Authorization", format!("Bearer {access_token}"))
+        .header("anthropic-beta", CLAUDE_OAUTH_BETA_HEADER)
+        .header("User-Agent", CLAUDE_USER_AGENT)
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .context("Failed to fetch Claude usage")
+}
+
+/// Send a minimal 1-token request to warm up the Claude account quota window.
+pub async fn warmup(account: &ProviderStoredAccount) -> Result<()> {
+    let (working_account, access_token) = ensure_fresh_access_token(account).await?;
+    let client = reqwest::Client::new();
+
+    let mut resp = send_warmup_request(&client, &access_token).await?;
+    if resp.status() == StatusCode::UNAUTHORIZED {
+        let refreshed = refresh_claude_tokens(&working_account).await?;
+        if let ProviderCredentials::Claude {
+            ref claude_ai_oauth,
+            ..
+        } = refreshed.credentials
+        {
+            if let Some(tok) = claude_ai_oauth.get("accessToken").and_then(|v| v.as_str()) {
+                resp = send_warmup_request(&client, tok).await?;
+            }
+        }
+    }
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let err_body = resp.text().await.unwrap_or_default();
+        println!("[Warmup][Claude] warm-up error ({status}): {err_body}");
+        anyhow::bail!("Claude warm-up failed with status {status}");
+    }
+
+    Ok(())
+}
+
+async fn send_warmup_request(
+    client: &reqwest::Client,
+    access_token: &str,
+) -> Result<reqwest::Response> {
+    client
+        .post(CLAUDE_MESSAGES_URL)
+        .header("Authorization", format!("Bearer {access_token}"))
+        .header("anthropic-version", "2023-06-01")
+        .header("anthropic-beta", CLAUDE_OAUTH_BETA_HEADER)
+        .header("User-Agent", CLAUDE_USER_AGENT)
+        .json(&json!({
+            "model": "claude-haiku-4-5-20251001",
+            "max_tokens": 1,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .context("Failed to send Claude warm-up request")
+}
+
+// ============================================================================
+// Process detection, close, and reopen
+// ============================================================================
+
+pub fn check_processes() -> Result<ProviderProcessInfo> {
+    let (pids, background_count) = find_claude_processes()?;
+    let count = pids.len();
+    Ok(ProviderProcessInfo {
+        count,
+        background_count,
+        can_switch: count == 0,
+        pids,
+    })
+}
+
+pub fn ensure_not_running() -> Result<(), String> {
+    let (pids, _) = find_claude_processes().map_err(|e| e.to_string())?;
+    if pids.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "Cannot switch accounts while {} Claude process{} running",
+        pids.len(),
+        if pids.len() == 1 { " is" } else { "es are" }
+    ))
+}
+
+fn find_claude_processes() -> Result<(Vec<u32>, usize)> {
+    #[cfg(unix)]
+    {
+        let output = Command::new("ps")
+            .args(["-axo", "pid=,tty=,command="])
+            .output()
+            .context("Failed to inspect processes")?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut pids = Vec::new();
+        let mut bg = 0usize;
+        let my_pid = std::process::id();
+
+        for line in stdout.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut parts = trimmed.split_whitespace();
+            let Some(pid_str) = parts.next() else { continue };
+            let Some(tty) = parts.next() else { continue };
+            let cmd = parts.collect::<Vec<_>>().join(" ");
+            let Ok(pid) = pid_str.parse::<u32>() else { continue };
+            if pid == my_pid {
+                continue;
+            }
+            let lower = cmd.to_ascii_lowercase();
+            if lower.contains("codex-switcher") || lower.contains("claude code url handler") {
+                continue;
+            }
+
+            let is_desktop =
+                cmd.contains("/Claude.app/Contents/MacOS/Claude") && !cmd.contains("--type=");
+            let first = cmd.split_whitespace().next().unwrap_or("");
+            let is_cli = first == "claude" || first.ends_with("/claude");
+            let has_tty = tty != "??" && tty != "?";
+
+            if is_desktop || (is_cli && has_tty) {
+                pids.push(pid);
+            } else if is_cli {
+                bg += 1;
+            }
+        }
+        pids.sort_unstable();
+        pids.dedup();
+        Ok((pids, bg))
+    }
+
+    #[cfg(not(unix))]
+    {
+        Ok((Vec::new(), 0))
+    }
+}
+
+pub fn kill_processes(force_close: bool) -> Result<KillProviderProcessesResult> {
+    let (pids, _) = find_claude_processes()?;
+    let targeted_count = pids.len();
+
+    #[cfg(target_os = "macos")]
+    {
+        if !force_close && !pids.is_empty() {
+            let _ = Command::new("/usr/bin/osascript")
+                .args([
+                    "-e",
+                    r#"tell application id "com.anthropic.claudefordesktop" to quit"#,
+                ])
+                .status();
+            wait_for_exit(&pids, Duration::from_secs(5));
+        }
+
+        let signal = if force_close { "-9" } else { "-TERM" };
+        for &pid in &pids {
+            if process_exists(pid) {
+                let _ = Command::new("/bin/kill")
+                    .args([signal, &pid.to_string()])
+                    .status();
+            }
+        }
+        wait_for_exit(&pids, Duration::from_secs(3));
+
+        let killed_pids: Vec<u32> = pids
+            .iter()
+            .copied()
+            .filter(|pid| !process_exists(*pid))
+            .collect();
+        let failed_pids: Vec<u32> = pids
+            .iter()
+            .copied()
+            .filter(|pid| process_exists(*pid))
+            .collect();
+
+        Ok(KillProviderProcessesResult {
+            targeted_count,
+            killed_pids,
+            failed_pids,
+        })
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(KillProviderProcessesResult {
+            targeted_count,
+            killed_pids: Vec::new(),
+            failed_pids: pids,
+        })
+    }
+}
+
+pub fn open_app() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        if Command::new("open")
+            .args(["-b", "com.anthropic.claudefordesktop"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
+        if Command::new("open")
+            .args(["-a", "Claude"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
+        anyhow::bail!("Claude app is not installed or could not be opened");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        anyhow::bail!("Opening Claude is currently supported on macOS");
+    }
+}
+
+#[cfg(unix)]
+fn process_exists(pid: u32) -> bool {
+    Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "pid="])
+        .output()
+        .map(|o| {
+            o.status.success()
+                && String::from_utf8_lossy(&o.stdout)
+                    .split_whitespace()
+                    .any(|v| v == pid.to_string())
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(unix)]
+fn wait_for_exit(pids: &[u32], timeout: Duration) {
+    let start = Instant::now();
+    while pids.iter().any(|&p| process_exists(p)) && start.elapsed() < timeout {
+        std::thread::sleep(Duration::from_millis(120));
+    }
+}
