@@ -906,7 +906,43 @@ fn find_claude_processes() -> Result<(Vec<u32>, usize)> {
         Ok((pids, bg))
     }
 
-    #[cfg(not(unix))]
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+        let output = Command::new("tasklist")
+            .args(["/FO", "CSV", "/NH"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .context("Failed to inspect Windows processes")?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut pids = Vec::new();
+        let my_pid = std::process::id();
+
+        for line in stdout.lines() {
+            let cols: Vec<&str> = line.split("\",\"").collect();
+            if cols.len() < 2 {
+                continue;
+            }
+            let image = cols[0].trim_matches('"').to_ascii_lowercase();
+            let pid_str = cols[1].trim_matches('"');
+            let Ok(pid) = pid_str.parse::<u32>() else {
+                continue;
+            };
+            if pid == my_pid {
+                continue;
+            }
+            if image == "claude.exe" {
+                pids.push(pid);
+            }
+        }
+        pids.sort_unstable();
+        pids.dedup();
+        Ok((pids, 0))
+    }
+
+    #[cfg(all(not(unix), not(target_os = "windows")))]
     {
         Ok((Vec::new(), 0))
     }
@@ -956,7 +992,43 @@ pub fn kill_processes(force_close: bool) -> Result<KillProviderProcessesResult> 
         })
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+        for &pid in &pids {
+            let mut args = vec!["/PID", &pid.to_string()];
+            if force_close {
+                args.insert(0, "/F");
+                args.insert(1, "/T");
+            }
+            let _ = Command::new("taskkill")
+                .args(&args)
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+        }
+        std::thread::sleep(Duration::from_millis(800));
+        let (remaining, _) = find_claude_processes().unwrap_or_default();
+        let killed_pids: Vec<u32> = pids
+            .iter()
+            .copied()
+            .filter(|pid| !remaining.contains(pid))
+            .collect();
+        let failed_pids: Vec<u32> = pids
+            .iter()
+            .copied()
+            .filter(|pid| remaining.contains(pid))
+            .collect();
+
+        Ok(KillProviderProcessesResult {
+            targeted_count,
+            killed_pids,
+            failed_pids,
+        })
+    }
+
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
         Ok(KillProviderProcessesResult {
             targeted_count,
@@ -988,9 +1060,43 @@ pub fn open_app() -> Result<()> {
         anyhow::bail!("Claude app is not installed or could not be opened");
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
     {
-        anyhow::bail!("Opening Claude is currently supported on macOS");
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+        let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
+        let candidates = [
+            PathBuf::from(&local_app)
+                .join("AnthropicClaude")
+                .join("claude.exe"),
+            PathBuf::from(&local_app)
+                .join("Programs")
+                .join("claude-desktop")
+                .join("Claude.exe"),
+        ];
+        for exe in candidates {
+            if exe.exists() {
+                Command::new(&exe)
+                    .spawn()
+                    .with_context(|| format!("Failed to launch {}", exe.display()))?;
+                return Ok(());
+            }
+        }
+        let status = Command::new("cmd")
+            .args(["/C", "start", "", "Claude"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .context("Failed to launch Claude on Windows")?;
+        if status.success() {
+            return Ok(());
+        }
+        anyhow::bail!("Claude app is not installed or could not be opened");
+    }
+
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        anyhow::bail!("Opening Claude is currently supported on macOS and Windows");
     }
 }
 

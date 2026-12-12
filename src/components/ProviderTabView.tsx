@@ -56,8 +56,8 @@ const PROVIDER_META: Record<
       "Reads your active Antigravity token from macOS Keychain or ~/.gemini/jetski-standalone-oauth-token.",
     emptyHint:
       "Snapshot your currently signed-in Antigravity account or import a token file to get started.",
-    primaryLabel: "Gemini (5h)",
-    secondaryLabel: "Claude (5h)",
+    primaryLabel: "Gemini",
+    secondaryLabel: "Claude & GPT (Weekly)",
   },
   claude: {
     label: "Claude",

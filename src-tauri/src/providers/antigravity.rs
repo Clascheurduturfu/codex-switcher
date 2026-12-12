@@ -367,7 +367,32 @@ pub async fn get_usage(account: &ProviderStoredAccount) -> Result<UsageInfo> {
         .await
         .context("Failed to parse Antigravity quota response")?;
 
-    let (gemini_used, gemini_reset, partner_used, partner_reset) = parse_model_quotas(&body);
+    let (gemini_used, gemini_reset, mut partner_used, mut partner_reset) = parse_model_quotas(&body);
+    let mut partner_window_minutes = partner_used.map(|_| 300);
+
+    // 3) Fetch weekly + 5h summary buckets (including Claude & GPT weekly limit) via retrieveUserQuotaSummary
+    if let Ok(summary_resp) = client
+        .post(format!(
+            "{CLOUDCODE_BASE_URL}/v1internal:retrieveUserQuotaSummary"
+        ))
+        .header("Authorization", format!("Bearer {access_token}"))
+        .header("User-Agent", ANTIGRAVITY_USER_AGENT)
+        .json(&json!({}))
+        .send()
+        .await
+    {
+        if summary_resp.status().is_success() {
+            if let Ok(summary_body) = summary_resp.json::<Value>().await {
+                if let Some((weekly_used, weekly_reset, weekly_mins)) =
+                    parse_partner_summary_quota(&summary_body)
+                {
+                    partner_used = Some(weekly_used);
+                    partner_reset = weekly_reset.or(partner_reset);
+                    partner_window_minutes = Some(weekly_mins);
+                }
+            }
+        }
+    }
 
     Ok(UsageInfo {
         account_id: account.id.clone(),
@@ -376,13 +401,57 @@ pub async fn get_usage(account: &ProviderStoredAccount) -> Result<UsageInfo> {
         primary_window_minutes: gemini_used.map(|_| 300),
         primary_resets_at: gemini_reset,
         secondary_used_percent: partner_used,
-        secondary_window_minutes: partner_used.map(|_| 300),
+        secondary_window_minutes: partner_window_minutes,
         secondary_resets_at: partner_reset,
         has_credits: None,
         unlimited_credits: None,
         credits_balance: None,
         error: None,
     })
+}
+
+fn parse_partner_summary_quota(body: &Value) -> Option<(f64, Option<i64>, i64)> {
+    let groups = body.get("groups").and_then(|g| g.as_array())?;
+    for group in groups {
+        let display = group
+            .get("displayName")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_partner_group =
+            display.contains("claude") || display.contains("gpt") || display.contains("3p");
+        if !is_partner_group {
+            continue;
+        }
+        let buckets = group.get("buckets").and_then(|b| b.as_array())?;
+        let chosen = buckets
+            .iter()
+            .find(|b| {
+                b.get("window").and_then(|w| w.as_str()) == Some("weekly")
+                    || b.get("bucketId")
+                        .and_then(|id| id.as_str())
+                        .map(|id| id.contains("weekly"))
+                        .unwrap_or(false)
+            })
+            .or_else(|| buckets.first())?;
+
+        let rem = chosen.get("remainingFraction").and_then(|v| v.as_f64())?;
+        let used = ((1.0 - rem.clamp(0.0, 1.0)) * 100.0).round();
+        let reset = chosen
+            .get("resetTime")
+            .and_then(|v| v.as_str())
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.timestamp());
+        let is_weekly = chosen.get("window").and_then(|w| w.as_str()) == Some("weekly")
+            || chosen
+                .get("bucketId")
+                .and_then(|id| id.as_str())
+                .map(|id| id.contains("weekly"))
+                .unwrap_or(false);
+        let mins = if is_weekly { 10080 } else { 300 };
+        return Some((used, reset, mins));
+    }
+    None
 }
 
 fn normalize_antigravity_tier(raw: &str) -> String {
@@ -586,7 +655,43 @@ fn find_antigravity_processes() -> Result<(Vec<u32>, usize)> {
         Ok((pids, bg))
     }
 
-    #[cfg(not(unix))]
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+        let output = Command::new("tasklist")
+            .args(["/FO", "CSV", "/NH"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .context("Failed to inspect Windows processes")?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut pids = Vec::new();
+        let my_pid = std::process::id();
+
+        for line in stdout.lines() {
+            let cols: Vec<&str> = line.split("\",\"").collect();
+            if cols.len() < 2 {
+                continue;
+            }
+            let image = cols[0].trim_matches('"').to_ascii_lowercase();
+            let pid_str = cols[1].trim_matches('"');
+            let Ok(pid) = pid_str.parse::<u32>() else {
+                continue;
+            };
+            if pid == my_pid {
+                continue;
+            }
+            if image == "antigravity.exe" {
+                pids.push(pid);
+            }
+        }
+        pids.sort_unstable();
+        pids.dedup();
+        Ok((pids, 0))
+    }
+
+    #[cfg(all(not(unix), not(target_os = "windows")))]
     {
         Ok((Vec::new(), 0))
     }
@@ -636,7 +741,43 @@ pub fn kill_processes(force_close: bool) -> Result<KillProviderProcessesResult> 
         })
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+        for &pid in &pids {
+            let mut args = vec!["/PID", &pid.to_string()];
+            if force_close {
+                args.insert(0, "/F");
+                args.insert(1, "/T");
+            }
+            let _ = Command::new("taskkill")
+                .args(&args)
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+        }
+        std::thread::sleep(Duration::from_millis(800));
+        let (remaining, _) = find_antigravity_processes().unwrap_or_default();
+        let killed_pids: Vec<u32> = pids
+            .iter()
+            .copied()
+            .filter(|pid| !remaining.contains(pid))
+            .collect();
+        let failed_pids: Vec<u32> = pids
+            .iter()
+            .copied()
+            .filter(|pid| remaining.contains(pid))
+            .collect();
+
+        Ok(KillProviderProcessesResult {
+            targeted_count,
+            killed_pids,
+            failed_pids,
+        })
+    }
+
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
         Ok(KillProviderProcessesResult {
             targeted_count,
@@ -668,9 +809,43 @@ pub fn open_app() -> Result<()> {
         anyhow::bail!("Antigravity app is not installed or could not be opened");
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
     {
-        anyhow::bail!("Opening Antigravity is currently supported on macOS");
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+        let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
+        let candidates = [
+            PathBuf::from(&local_app)
+                .join("Programs")
+                .join("Antigravity")
+                .join("Antigravity.exe"),
+            PathBuf::from(&local_app)
+                .join("Antigravity")
+                .join("Antigravity.exe"),
+        ];
+        for exe in candidates {
+            if exe.exists() {
+                Command::new(&exe)
+                    .spawn()
+                    .with_context(|| format!("Failed to launch {}", exe.display()))?;
+                return Ok(());
+            }
+        }
+        let status = Command::new("cmd")
+            .args(["/C", "start", "", "Antigravity"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .context("Failed to launch Antigravity on Windows")?;
+        if status.success() {
+            return Ok(());
+        }
+        anyhow::bail!("Antigravity app is not installed or could not be opened");
+    }
+
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        anyhow::bail!("Opening Antigravity is currently supported on macOS and Windows");
     }
 }
 
