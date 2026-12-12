@@ -1,11 +1,41 @@
-import { useState, useRef, useEffect, useCallback } from "react";
-import type { ExternalProvider, ProviderAccountWithUsage } from "../types";
-import { useProviderAccounts } from "../hooks/useProviderAccounts";
+import { useState, useRef, useEffect } from "react";
+import type {
+  ExternalProvider,
+  KillProviderProcessesResult,
+  ProviderAccountInfo,
+  ProviderAccountWithUsage,
+  ProviderProcessInfo,
+  UsageInfo,
+} from "../types";
 import { UsageBar } from "./UsageBar";
-import { isTauriRuntime, pickAuthJsonFile, describeFileSource } from "../lib/platform";
+import { isTauriRuntime, pickCredentialFile, describeFileSource } from "../lib/platform";
 
-interface ProviderTabViewProps {
+export interface ProviderTabViewProps {
   provider: ExternalProvider;
+  accounts: ProviderAccountWithUsage[];
+  loading: boolean;
+  error: string | null;
+  processInfo: ProviderProcessInfo | null;
+  maskedIds: Set<string>;
+  isWarmingAll: boolean;
+  isAddOpen: boolean;
+  setIsAddOpen: (open: boolean) => void;
+  closeModalOpen: boolean;
+  setCloseModalOpen: (open: boolean) => void;
+  pendingSwitchId: string | null;
+  setPendingSwitchId: (id: string | null) => void;
+  onToggleMask: (accountId: string) => void;
+  onRefreshSingle: (accountId: string) => Promise<UsageInfo | null>;
+  onCheckProcesses: () => Promise<ProviderProcessInfo | null>;
+  onKillProcesses: (forceClose: boolean) => Promise<KillProviderProcessesResult>;
+  onOpenApp: () => Promise<void>;
+  onImportCurrent: (name: string) => Promise<ProviderAccountInfo>;
+  onImportFile: (path: string, name: string) => Promise<ProviderAccountInfo>;
+  onSwitchAccount: (accountId: string) => Promise<void>;
+  onDeleteAccount: (accountId: string) => Promise<void>;
+  onRenameAccount: (accountId: string, newName: string) => Promise<void>;
+  onWarmupAccount: (accountId: string) => Promise<void>;
+  showToast: (message: string, isError?: boolean) => void;
 }
 
 const PROVIDER_META: Record<
@@ -15,6 +45,8 @@ const PROVIDER_META: Record<
     appName: string;
     credentialHint: string;
     emptyHint: string;
+    primaryLabel?: string;
+    secondaryLabel?: string;
   }
 > = {
   antigravity: {
@@ -23,17 +55,31 @@ const PROVIDER_META: Record<
     credentialHint:
       "Reads your active Antigravity token from macOS Keychain or ~/.gemini/jetski-standalone-oauth-token.",
     emptyHint:
-      "Snapshot your currently signed-in Antigravity account or import a token JSON file to get started.",
+      "Snapshot your currently signed-in Antigravity account or import a token file to get started.",
+    primaryLabel: "Gemini (5h)",
+    secondaryLabel: "Claude (5h)",
   },
   claude: {
     label: "Claude",
     appName: "Claude",
     credentialHint:
-      "Reads your active Claude Code OAuth session from ~/.claude/.credentials.json, macOS Keychain, and ~/.claude.json.",
+      "Snapshots your active Claude Desktop session (Cookies & config) and matching Claude Code CLI OAuth credentials.",
     emptyHint:
-      "Snapshot your currently signed-in Claude account or import a .credentials.json file to get started.",
+      "Snapshot your currently signed-in Claude Desktop / Claude Code session or import a credentials file to get started.",
+    primaryLabel: "5h limit",
+    secondaryLabel: "7d limit",
   },
 };
+
+function formatLastRefresh(date: Date | null): string {
+  if (!date) return "Never";
+  const diff = Math.floor((Date.now() - date.getTime()) / 1000);
+  if (diff < 5) return "Just now";
+  if (diff < 60) return `${diff}s ago`;
+  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+  return date.toLocaleDateString();
+}
 
 function ProviderAccountCard({
   account,
@@ -42,6 +88,8 @@ function ProviderAccountCard({
   masked,
   switching,
   warmingUp,
+  primaryLabel,
+  secondaryLabel,
   onSwitch,
   onWarmup,
   onRefresh,
@@ -55,6 +103,8 @@ function ProviderAccountCard({
   masked: boolean;
   switching: boolean;
   warmingUp: boolean;
+  primaryLabel?: string;
+  secondaryLabel?: string;
   onSwitch: () => void;
   onWarmup: () => void;
   onRefresh: () => Promise<unknown>;
@@ -63,6 +113,9 @@ function ProviderAccountCard({
   onToggleMask: () => void;
 }) {
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [lastRefresh, setLastRefresh] = useState<Date | null>(
+    account.usage && !account.usage.error ? new Date() : null
+  );
   const [isEditing, setIsEditing] = useState(false);
   const [editName, setEditName] = useState(account.name);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -73,6 +126,12 @@ function ProviderAccountCard({
       inputRef.current.select();
     }
   }, [isEditing]);
+
+  useEffect(() => {
+    if (account.usage && !account.usage.error) {
+      setLastRefresh(new Date());
+    }
+  }, [account.usage]);
 
   const handleRename = async () => {
     const trimmed = editName.trim();
@@ -102,6 +161,8 @@ function ProviderAccountCard({
     team: "bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-900/30 dark:text-blue-300 dark:border-blue-700",
     enterprise:
       "bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-900/30 dark:text-amber-300 dark:border-amber-700",
+    desktop:
+      "bg-gray-50 text-gray-600 border-gray-200 dark:bg-gray-800 dark:text-gray-300 dark:border-gray-700",
     free: "bg-gray-50 text-gray-600 border-gray-200 dark:bg-gray-800 dark:text-gray-300 dark:border-gray-700",
   };
   const planColorClass =
@@ -154,7 +215,7 @@ function ProviderAccountCard({
             )}
           </div>
 
-          <div className="flex shrink-0 items-center gap-2">
+          <div className="flex shrink-0 items-center justify-end gap-2">
             <button
               onClick={async () => {
                 setIsRefreshing(true);
@@ -166,7 +227,7 @@ function ProviderAccountCard({
               }}
               disabled={isRefreshing}
               className="p-1 text-gray-400 dark:text-gray-500 hover:text-gray-600 dark:hover:text-gray-300 transition-colors disabled:opacity-50"
-              title="Refresh quota"
+              title="Refresh usage"
             >
               <span
                 className={`inline-block h-4 w-4 text-base leading-none ${
@@ -181,7 +242,31 @@ function ProviderAccountCard({
               className="p-1 text-gray-400 dark:text-gray-500 hover:text-gray-600 dark:hover:text-gray-300 transition-colors"
               title={masked ? "Show info" : "Hide info"}
             >
-              {masked ? "👁‍🗨" : "👁"}
+              {masked ? (
+                <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    strokeWidth={2}
+                    d="M13.875 18.825A10.05 10.05 0 0112 19c-4.478 0-8.268-2.943-9.543-7a9.97 9.97 0 011.563-3.029m5.858.908a3 3 0 114.243 4.243M9.878 9.878l4.242 4.242M9.88 9.88l-3.29-3.29m7.532 7.532l3.29 3.29M3 3l3.59 3.59m0 0A9.953 9.953 0 0112 5c4.478 0 8.268 2.943 9.543 7a10.025 10.025 0 01-4.132 5.411m0 0L21 21"
+                  />
+                </svg>
+              ) : (
+                <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    strokeWidth={2}
+                    d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"
+                  />
+                  <path
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    strokeWidth={2}
+                    d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z"
+                  />
+                </svg>
+              )}
             </button>
             <span
               className={`px-2.5 py-1 text-xs font-medium rounded-full border ${planColorClass}`}
@@ -199,8 +284,20 @@ function ProviderAccountCard({
       </div>
 
       <div className="mb-3">
-        <UsageBar usage={account.usage} loading={isRefreshing || account.usageLoading} />
+        <UsageBar
+          usage={account.usage}
+          loading={isRefreshing || account.usageLoading}
+          primaryLabel={primaryLabel}
+          secondaryLabel={secondaryLabel}
+          rawError
+        />
       </div>
+
+      {lastRefresh && (
+        <div className="flex items-center justify-between text-xs text-gray-400 dark:text-gray-500 mb-3">
+          <span>Last updated: {formatLastRefresh(lastRefresh)}</span>
+        </div>
+      )}
 
       <div className="flex gap-2 mt-3">
         {account.is_active ? (
@@ -225,6 +322,22 @@ function ProviderAccountCard({
                 : `Switch ${appName} account`
             }
           >
+            {appRunning && !switching && (
+              <svg
+                className="h-4 w-4"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth={2}
+                aria-hidden="true"
+              >
+                <path
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  d="M12 9v4m0 4h.01M10.3 3.9 1.8 18.1A2 2 0 003.5 21h17a2 2 0 001.7-2.9L13.7 3.9a2 2 0 00-3.4 0Z"
+                />
+              </svg>
+            )}
             {switching ? "Switching..." : "Switch"}
           </button>
         )}
@@ -252,28 +365,35 @@ function ProviderAccountCard({
   );
 }
 
-export function ProviderTabView({ provider }: ProviderTabViewProps) {
+export function ProviderTabView({
+  provider,
+  accounts,
+  loading,
+  error,
+  processInfo,
+  maskedIds,
+  isWarmingAll,
+  isAddOpen,
+  setIsAddOpen,
+  closeModalOpen,
+  setCloseModalOpen,
+  pendingSwitchId,
+  setPendingSwitchId,
+  onToggleMask,
+  onRefreshSingle,
+  onCheckProcesses,
+  onKillProcesses,
+  onOpenApp,
+  onImportCurrent,
+  onImportFile,
+  onSwitchAccount,
+  onDeleteAccount,
+  onRenameAccount,
+  onWarmupAccount,
+  showToast,
+}: ProviderTabViewProps) {
   const meta = PROVIDER_META[provider];
-  const {
-    accounts,
-    loading,
-    error,
-    processInfo,
-    refreshUsage,
-    refreshSingleUsage,
-    checkProcesses,
-    killProcesses,
-    openApp,
-    importCurrent,
-    importFromFile,
-    switchAccount,
-    deleteAccount,
-    renameAccount,
-    warmupAccount,
-    warmupAllAccounts,
-  } = useProviderAccounts(provider);
 
-  const [isAddOpen, setIsAddOpen] = useState(false);
   const [addMode, setAddMode] = useState<"current" | "file">("current");
   const [addName, setAddName] = useState("");
   const [addFilePath, setAddFilePath] = useState<string | null>(null);
@@ -281,26 +401,12 @@ export function ProviderTabView({ provider }: ProviderTabViewProps) {
   const [addError, setAddError] = useState<string | null>(null);
 
   const [switchingId, setSwitchingId] = useState<string | null>(null);
-  const [pendingSwitchId, setPendingSwitchId] = useState<string | null>(null);
-  const [closeModalOpen, setCloseModalOpen] = useState(false);
   const [forceClose, setForceClose] = useState(false);
   const [reopenAfterSwitch, setReopenAfterSwitch] = useState(true);
   const [closingApp, setClosingApp] = useState(false);
 
-  const [isRefreshing, setIsRefreshing] = useState(false);
-  const [isWarmingAll, setIsWarmingAll] = useState(false);
   const [warmingUpId, setWarmingUpId] = useState<string | null>(null);
-  const [isOpeningApp, setIsOpeningApp] = useState(false);
   const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
-  const [maskedIds, setMaskedIds] = useState<Set<string>>(new Set());
-  const [toast, setToast] = useState<{ message: string; isError: boolean } | null>(null);
-  const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const showToast = useCallback((message: string, isError = false) => {
-    if (toastTimer.current) clearTimeout(toastTimer.current);
-    setToast({ message, isError });
-    toastTimer.current = setTimeout(() => setToast(null), isError ? 8000 : 3000);
-  }, []);
 
   const fmtErr = (err: unknown) =>
     err instanceof Error ? err.message : typeof err === "string" ? err : JSON.stringify(err);
@@ -313,13 +419,13 @@ export function ProviderTabView({ provider }: ProviderTabViewProps) {
   const handleSwitch = async (accountId: string) => {
     setSwitchingId(accountId);
     try {
-      const latest = await checkProcesses();
+      const latest = await onCheckProcesses();
       if (latest && !latest.can_switch) {
         setPendingSwitchId(accountId);
         setCloseModalOpen(true);
         return;
       }
-      await switchAccount(accountId);
+      await onSwitchAccount(accountId);
       showToast(`Switched ${meta.label} account.`);
     } catch (err) {
       showToast(`Switch failed: ${fmtErr(err)}`, true);
@@ -331,8 +437,8 @@ export function ProviderTabView({ provider }: ProviderTabViewProps) {
   const handleConfirmCloseAndSwitch = async () => {
     setClosingApp(true);
     try {
-      await killProcesses(forceClose);
-      const after = await checkProcesses();
+      await onKillProcesses(forceClose);
+      const after = await onCheckProcesses();
       if (after && !after.can_switch) {
         showToast(
           `${meta.appName} is still running. Try enabling Force close.`,
@@ -342,12 +448,12 @@ export function ProviderTabView({ provider }: ProviderTabViewProps) {
       }
 
       if (pendingSwitchId) {
-        await switchAccount(pendingSwitchId);
+        await onSwitchAccount(pendingSwitchId);
       }
 
       if (reopenAfterSwitch && isTauriRuntime()) {
         try {
-          await openApp();
+          await onOpenApp();
           showToast(
             pendingSwitchId
               ? `Switched ${meta.label} account and reopened ${meta.appName}.`
@@ -380,15 +486,15 @@ export function ProviderTabView({ provider }: ProviderTabViewProps) {
     setAddError(null);
     try {
       if (addMode === "current") {
-        await importCurrent(addName.trim());
+        await onImportCurrent(addName.trim());
         showToast(`Saved current ${meta.label} session.`);
       } else {
         if (!addFilePath) {
-          setAddError("Please select a JSON credentials file.");
+          setAddError("Please select a credentials file.");
           setAddLoading(false);
           return;
         }
-        await importFromFile(addFilePath, addName.trim());
+        await onImportFile(addFilePath, addName.trim());
         showToast(`Imported ${meta.label} account.`);
       }
       setAddName("");
@@ -408,7 +514,7 @@ export function ProviderTabView({ provider }: ProviderTabViewProps) {
       return;
     }
     try {
-      await deleteAccount(accountId);
+      await onDeleteAccount(accountId);
       setDeleteConfirmId(null);
       showToast("Account removed.");
     } catch (err) {
@@ -417,118 +523,7 @@ export function ProviderTabView({ provider }: ProviderTabViewProps) {
   };
 
   return (
-    <div className="space-y-5">
-      {/* Provider toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-gray-200 bg-white px-4 py-3 dark:border-gray-800 dark:bg-gray-900">
-        <div className="flex flex-wrap items-center gap-2">
-          <span
-            className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium ${
-              hasRunning
-                ? "border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-700 dark:bg-amber-900/30 dark:text-amber-300"
-                : "border-green-200 bg-green-50 text-green-700 dark:border-green-700 dark:bg-green-900/30 dark:text-green-300"
-            }`}
-          >
-            <span
-              className={`h-1.5 w-1.5 rounded-full ${
-                hasRunning ? "bg-amber-500" : "bg-green-500"
-              }`}
-            />
-            {hasRunning
-              ? `${processInfo?.count} ${meta.appName} running`
-              : `0 ${meta.appName} running`}
-          </span>
-
-          {hasRunning && (
-            <button
-              onClick={() => {
-                setPendingSwitchId(null);
-                setCloseModalOpen(true);
-              }}
-              className="rounded-md border border-red-200 bg-red-50 px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-100 dark:border-red-800 dark:bg-red-900/20 dark:text-red-300"
-            >
-              Close {meta.appName}
-            </button>
-          )}
-
-          {isTauriRuntime() && !hasRunning && (
-            <button
-              onClick={async () => {
-                setIsOpeningApp(true);
-                try {
-                  await openApp();
-                  showToast(`${meta.appName} opened.`);
-                } catch (err) {
-                  showToast(`Open failed: ${fmtErr(err)}`, true);
-                } finally {
-                  setIsOpeningApp(false);
-                }
-              }}
-              disabled={isOpeningApp}
-              className="rounded-md border border-green-200 bg-green-50 px-2.5 py-1 text-xs font-medium text-green-700 hover:bg-green-100 disabled:opacity-50 dark:border-green-800 dark:bg-green-900/20 dark:text-green-300"
-            >
-              {isOpeningApp ? "Opening..." : `Open ${meta.appName}`}
-            </button>
-          )}
-        </div>
-
-        <div className="flex items-center gap-2">
-          <button
-            onClick={async () => {
-              setIsRefreshing(true);
-              try {
-                await refreshUsage();
-                showToast(`${meta.label} quota refreshed.`);
-              } finally {
-                setIsRefreshing(false);
-              }
-            }}
-            disabled={isRefreshing || accounts.length === 0}
-            className="flex h-9 w-9 items-center justify-center rounded-lg bg-gray-100 text-gray-700 hover:bg-gray-200 disabled:opacity-50 dark:bg-gray-800 dark:text-gray-200 dark:hover:bg-gray-700"
-            title="Refresh all quotas"
-          >
-            <span className={isRefreshing ? "animate-spin inline-block" : ""}>↻</span>
-          </button>
-
-          <button
-            onClick={async () => {
-              setIsWarmingAll(true);
-              try {
-                const summary = await warmupAllAccounts();
-                if (summary.failed_account_ids.length === 0) {
-                  showToast(`Warm-up sent for ${summary.warmed_accounts} account(s).`);
-                } else {
-                  showToast(
-                    `Warmed ${summary.warmed_accounts}/${summary.total_accounts} (${summary.failed_account_ids.length} failed).`,
-                    true
-                  );
-                }
-              } catch (err) {
-                showToast(`Warm-up all failed: ${fmtErr(err)}`, true);
-              } finally {
-                setIsWarmingAll(false);
-              }
-            }}
-            disabled={isWarmingAll || accounts.length === 0}
-            className="flex h-9 w-9 items-center justify-center rounded-lg bg-amber-50 text-amber-700 hover:bg-amber-100 disabled:opacity-50 dark:bg-amber-900/20 dark:text-amber-300 dark:hover:bg-amber-900/40"
-            title="Warm up all accounts"
-          >
-            ⚡
-          </button>
-
-          <button
-            onClick={() => {
-              setAddMode("current");
-              setAddError(null);
-              setIsAddOpen(true);
-            }}
-            className="h-9 rounded-lg bg-gray-900 px-3.5 text-sm font-medium text-white hover:bg-gray-800 dark:bg-gray-100 dark:text-gray-900 dark:hover:bg-gray-200"
-          >
-            + Add {meta.label} Account
-          </button>
-        </div>
-      </div>
-
-      {/* Main list */}
+    <>
       {loading && accounts.length === 0 ? (
         <div className="flex flex-col items-center justify-center py-20">
           <div className="animate-spin h-10 w-10 border-2 border-gray-900 dark:border-gray-100 border-t-transparent rounded-full mb-4" />
@@ -537,18 +532,21 @@ export function ProviderTabView({ provider }: ProviderTabViewProps) {
           </p>
         </div>
       ) : error ? (
-        <div className="text-center py-16">
+        <div className="text-center py-20">
           <div className="text-red-600 dark:text-red-300 mb-2">
             Failed to load {meta.label} accounts
           </div>
           <p className="text-sm text-gray-500 dark:text-gray-400">{error}</p>
         </div>
       ) : accounts.length === 0 ? (
-        <div className="text-center py-16">
+        <div className="text-center py-20">
+          <div className="h-16 w-16 rounded-2xl bg-gray-100 dark:bg-gray-800 flex items-center justify-center mx-auto mb-4">
+            <span className="text-3xl">👤</span>
+          </div>
           <h2 className="text-xl font-semibold text-gray-900 dark:text-gray-100 mb-2">
-            No {meta.label} accounts saved yet
+            No {meta.label} accounts yet
           </h2>
-          <p className="text-sm text-gray-500 dark:text-gray-400 max-w-md mx-auto mb-6">
+          <p className="text-gray-500 dark:text-gray-400 max-w-md mx-auto mb-6">
             {meta.emptyHint}
           </p>
           <button
@@ -557,17 +555,17 @@ export function ProviderTabView({ provider }: ProviderTabViewProps) {
               setAddError(null);
               setIsAddOpen(true);
             }}
-            className="px-5 py-2.5 text-sm font-medium rounded-lg bg-gray-900 hover:bg-gray-800 dark:bg-gray-100 dark:hover:bg-gray-200 text-white dark:text-gray-900 transition-colors"
+            className="px-6 py-3 text-sm font-medium rounded-lg bg-gray-900 hover:bg-gray-800 dark:bg-gray-100 dark:hover:bg-gray-200 text-white dark:text-gray-900 transition-colors"
           >
-            Import Current {meta.label} Session
+            Add Account
           </button>
         </div>
       ) : (
         <div className="space-y-4">
           {activeAccount && (
             <section>
-              <h2 className="text-sm font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider mb-3">
-                Active {meta.label} Account
+              <h2 className="text-sm font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider mb-4">
+                Active Account
               </h2>
               <ProviderAccountCard
                 account={activeAccount}
@@ -576,11 +574,13 @@ export function ProviderTabView({ provider }: ProviderTabViewProps) {
                 masked={maskedIds.has(activeAccount.id)}
                 switching={switchingId === activeAccount.id}
                 warmingUp={isWarmingAll || warmingUpId === activeAccount.id}
+                primaryLabel={meta.primaryLabel}
+                secondaryLabel={meta.secondaryLabel}
                 onSwitch={() => {}}
                 onWarmup={async () => {
                   setWarmingUpId(activeAccount.id);
                   try {
-                    await warmupAccount(activeAccount.id);
+                    await onWarmupAccount(activeAccount.id);
                     showToast(`Warm-up sent for ${activeAccount.name}`);
                   } catch (err) {
                     showToast(`Warm-up failed: ${fmtErr(err)}`, true);
@@ -588,25 +588,18 @@ export function ProviderTabView({ provider }: ProviderTabViewProps) {
                     setWarmingUpId(null);
                   }
                 }}
-                onRefresh={() => refreshSingleUsage(activeAccount.id)}
-                onRename={(n) => renameAccount(activeAccount.id, n)}
+                onRefresh={() => onRefreshSingle(activeAccount.id)}
+                onRename={(n) => onRenameAccount(activeAccount.id, n)}
                 onDelete={() => void handleDelete(activeAccount.id)}
-                onToggleMask={() =>
-                  setMaskedIds((prev) => {
-                    const next = new Set(prev);
-                    if (next.has(activeAccount.id)) next.delete(activeAccount.id);
-                    else next.add(activeAccount.id);
-                    return next;
-                  })
-                }
+                onToggleMask={() => onToggleMask(activeAccount.id)}
               />
             </section>
           )}
 
           {otherAccounts.length > 0 && (
             <section>
-              <h2 className="text-sm font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider mb-3">
-                Other {meta.label} Accounts ({otherAccounts.length})
+              <h2 className="text-sm font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider mb-4">
+                Other Accounts ({otherAccounts.length})
               </h2>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 {otherAccounts.map((account) => (
@@ -618,11 +611,13 @@ export function ProviderTabView({ provider }: ProviderTabViewProps) {
                     masked={maskedIds.has(account.id)}
                     switching={switchingId === account.id}
                     warmingUp={isWarmingAll || warmingUpId === account.id}
+                    primaryLabel={meta.primaryLabel}
+                    secondaryLabel={meta.secondaryLabel}
                     onSwitch={() => void handleSwitch(account.id)}
                     onWarmup={async () => {
                       setWarmingUpId(account.id);
                       try {
-                        await warmupAccount(account.id);
+                        await onWarmupAccount(account.id);
                         showToast(`Warm-up sent for ${account.name}`);
                       } catch (err) {
                         showToast(`Warm-up failed: ${fmtErr(err)}`, true);
@@ -630,17 +625,10 @@ export function ProviderTabView({ provider }: ProviderTabViewProps) {
                         setWarmingUpId(null);
                       }
                     }}
-                    onRefresh={() => refreshSingleUsage(account.id)}
-                    onRename={(n) => renameAccount(account.id, n)}
+                    onRefresh={() => onRefreshSingle(account.id)}
+                    onRename={(n) => onRenameAccount(account.id, n)}
                     onDelete={() => void handleDelete(account.id)}
-                    onToggleMask={() =>
-                      setMaskedIds((prev) => {
-                        const next = new Set(prev);
-                        if (next.has(account.id)) next.delete(account.id);
-                        else next.add(account.id);
-                        return next;
-                      })
-                    }
+                    onToggleMask={() => onToggleMask(account.id)}
                   />
                 ))}
               </div>
@@ -690,7 +678,7 @@ export function ProviderTabView({ provider }: ProviderTabViewProps) {
                     : "text-gray-400 hover:text-gray-600"
                 }`}
               >
-                Import JSON File
+                Import File
               </button>
             </div>
 
@@ -715,7 +703,7 @@ export function ProviderTabView({ provider }: ProviderTabViewProps) {
               ) : (
                 <div>
                   <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
-                    Select Credentials JSON
+                    Select Credentials File
                   </label>
                   <div className="flex gap-2">
                     <div className="flex-1 px-4 py-2.5 bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg text-sm text-gray-600 dark:text-gray-300 truncate">
@@ -723,7 +711,7 @@ export function ProviderTabView({ provider }: ProviderTabViewProps) {
                     </div>
                     <button
                       onClick={async () => {
-                        const selected = await pickAuthJsonFile();
+                        const selected = await pickCredentialFile();
                         if (typeof selected === "string") setAddFilePath(selected);
                       }}
                       className="px-4 py-2.5 bg-gray-100 hover:bg-gray-200 dark:bg-gray-800 dark:hover:bg-gray-700 border border-gray-200 dark:border-gray-700 rounded-lg text-sm font-medium text-gray-700 dark:text-gray-200"
@@ -833,23 +821,11 @@ export function ProviderTabView({ provider }: ProviderTabViewProps) {
         </div>
       )}
 
-      {/* Toasts */}
-      {toast && (
-        <div
-          className={`fixed bottom-16 left-1/2 -translate-x-1/2 px-4 py-3 rounded-lg shadow-lg text-sm z-50 ${
-            toast.isError
-              ? "bg-red-600 text-white"
-              : "bg-emerald-600 text-white"
-          }`}
-        >
-          {toast.message}
-        </div>
-      )}
       {deleteConfirmId && (
         <div className="fixed bottom-6 left-1/2 -translate-x-1/2 px-4 py-3 bg-red-600 text-white rounded-lg shadow-lg text-sm z-50">
           Click delete again to confirm removal
         </div>
       )}
-    </div>
+    </>
   );
 }

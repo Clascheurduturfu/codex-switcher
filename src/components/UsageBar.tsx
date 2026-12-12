@@ -4,6 +4,9 @@ import { formatUsageError } from "../lib/usageError";
 interface UsageBarProps {
   usage?: UsageInfo;
   loading?: boolean;
+  primaryLabel?: string;
+  secondaryLabel?: string;
+  rawError?: boolean;
 }
 
 function formatResetTime(resetAt: number | null | undefined): string {
@@ -39,11 +42,13 @@ function formatWindowDuration(minutes: number | null | undefined): string {
 
 function RateLimitBar({
   label,
+  explicitLabel,
   usedPercent,
   windowMinutes,
   resetsAt,
 }: {
   label: string;
+  explicitLabel?: string;
   usedPercent: number;
   windowMinutes?: number | null;
   resetsAt?: number | null;
@@ -66,7 +71,7 @@ function RateLimitBar({
   return (
     <div className="space-y-1">
       <div className="flex justify-between text-xs text-gray-500 dark:text-gray-400">
-        <span>{windowLabel ? `${windowLabel} limit` : label}</span>
+        <span>{explicitLabel ?? (windowLabel ? `${windowLabel} limit` : label)}</span>
         <span>
           {remainingPercent.toFixed(0)}% left
           {resetLabel && ` • resets ${resetLabel}`}
@@ -83,7 +88,13 @@ function RateLimitBar({
   );
 }
 
-export function UsageBar({ usage, loading }: UsageBarProps) {
+export function UsageBar({
+  usage,
+  loading,
+  primaryLabel,
+  secondaryLabel,
+  rawError = false,
+}: UsageBarProps) {
   if (loading && !usage) {
     return (
       <div className="space-y-2">
@@ -106,6 +117,13 @@ export function UsageBar({ usage, loading }: UsageBarProps) {
   }
 
   if (usage.error) {
+    if (rawError) {
+      return (
+        <div className="py-1 text-xs text-gray-500 dark:text-gray-400" role="status">
+          {usage.error}
+        </div>
+      );
+    }
     const { title, message } = formatUsageError(usage.error);
     return (
       <div className="py-1 text-xs text-gray-500 dark:text-gray-400" role="status">
@@ -131,6 +149,7 @@ export function UsageBar({ usage, loading }: UsageBarProps) {
       {hasPrimary && (
         <RateLimitBar
           label="5h Limit"
+          explicitLabel={primaryLabel}
           usedPercent={usage.primary_used_percent!}
           windowMinutes={usage.primary_window_minutes}
           resetsAt={usage.primary_resets_at}
@@ -139,6 +158,7 @@ export function UsageBar({ usage, loading }: UsageBarProps) {
       {hasSecondary && (
         <RateLimitBar
           label="Weekly Limit"
+          explicitLabel={secondaryLabel}
           usedPercent={usage.secondary_used_percent!}
           windowMinutes={usage.secondary_window_minutes}
           resetsAt={usage.secondary_resets_at}

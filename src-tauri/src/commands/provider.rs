@@ -89,9 +89,18 @@ pub async fn provider_switch_account(
         ProviderCredentials::Claude {
             claude_ai_oauth,
             oauth_account,
+            desktop_config_fields,
+            has_desktop_cookies,
+            ..
         } => {
-            claude::write_live_credentials(claude_ai_oauth, oauth_account.as_ref())
-                .map_err(|e| e.to_string())?;
+            claude::write_live_credentials(
+                &account.id,
+                claude_ai_oauth.as_ref(),
+                oauth_account.as_ref(),
+                desktop_config_fields.as_ref(),
+                *has_desktop_cookies,
+            )
+            .map_err(|e| e.to_string())?;
         }
     }
 
@@ -104,6 +113,9 @@ pub async fn provider_delete_account(
     provider: ProviderKind,
     account_id: String,
 ) -> Result<(), String> {
+    if provider == ProviderKind::Claude {
+        claude::cleanup_desktop_profile(&account_id);
+    }
     remove_provider_account(provider, &account_id).map_err(|e| e.to_string())
 }
 

@@ -508,6 +508,9 @@ pub async fn warmup(account: &ProviderStoredAccount) -> Result<()> {
             let status = gen_resp.status();
             let err_body = gen_resp.text().await.unwrap_or_default();
             println!("[Warmup][Antigravity] generateContent status {status}: {err_body}");
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                anyhow::bail!("Gemini quota exhausted (429) — wait for reset");
+            }
             anyhow::bail!("Antigravity warm-up failed with status {status}");
         }
     }

@@ -1,4 +1,4 @@
-//! Claude auth token swapping, OAuth refresh, process control, quota & warmup
+//! Claude Desktop & Claude Code CLI auth swapping, OAuth refresh, process control, quota & warmup
 
 use std::fs;
 use std::path::PathBuf;
@@ -27,6 +27,12 @@ const CLAUDE_MESSAGES_URL: &str = "https://api.anthropic.com/v1/messages";
 const CLAUDE_OAUTH_BETA_HEADER: &str = "oauth-2025-04-20";
 const CLAUDE_USER_AGENT: &str = "claude-code/2.1.0";
 
+const DESKTOP_CONFIG_AUTH_KEYS: &[&str] = &[
+    "lastKnownAccountUuid",
+    "oauth:tokenCache",
+    "bootSideSessions",
+];
+
 fn claude_credentials_file() -> Result<PathBuf> {
     let home = dirs::home_dir().context("Could not find home directory")?;
     Ok(home.join(".claude").join(".credentials.json"))
@@ -37,9 +43,171 @@ fn claude_state_file() -> Result<PathBuf> {
     Ok(home.join(".claude.json"))
 }
 
-/// Read live Claude OAuth credentials from ~/.claude/.credentials.json and macOS Keychain,
+#[cfg(target_os = "macos")]
+fn claude_desktop_support_dir() -> Result<PathBuf> {
+    let home = dirs::home_dir().context("Could not find home directory")?;
+    Ok(home
+        .join("Library")
+        .join("Application Support")
+        .join("Claude"))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn claude_desktop_support_dir() -> Result<PathBuf> {
+    let config = dirs::config_dir().context("Could not find config directory")?;
+    Ok(config.join("Claude"))
+}
+
+fn desktop_profile_dir(account_id: &str) -> Result<PathBuf> {
+    let home = dirs::home_dir().context("Could not find home directory")?;
+    Ok(home
+        .join(".codex-switcher")
+        .join("claude_desktop_profiles")
+        .join(account_id))
+}
+
+/// Remove stored Claude Desktop profile snapshot files for a deleted account.
+pub fn cleanup_desktop_profile(account_id: &str) {
+    if let Ok(dir) = desktop_profile_dir(account_id) {
+        if dir.exists() {
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+/// Read Claude Desktop's `lastKnownAccountUuid` and auth-related fields from `config.json`.
+fn read_desktop_config_auth() -> Result<(Option<String>, Option<Value>)> {
+    let dir = claude_desktop_support_dir()?;
+    let cfg_path = dir.join("config.json");
+    if !cfg_path.exists() {
+        return Ok((None, None));
+    }
+    let content = fs::read_to_string(&cfg_path)?;
+    let root: Value = serde_json::from_str(&content)?;
+    let Some(obj) = root.as_object() else {
+        return Ok((None, None));
+    };
+
+    let uuid = obj
+        .get("lastKnownAccountUuid")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut fields = serde_json::Map::new();
+    for &key in DESKTOP_CONFIG_AUTH_KEYS {
+        if let Some(val) = obj.get(key) {
+            fields.insert(key.to_string(), val.clone());
+        }
+    }
+
+    let snapshot = if fields.is_empty() {
+        None
+    } else {
+        Some(Value::Object(fields))
+    };
+
+    Ok((uuid, snapshot))
+}
+
+/// Snapshot Claude Desktop's `Cookies` database into `~/.codex-switcher/claude_desktop_profiles/<account_id>/Cookies`.
+fn snapshot_desktop_cookies(account_id: &str) -> Result<bool> {
+    let src_dir = claude_desktop_support_dir()?;
+    let src_cookies = src_dir.join("Cookies");
+    if !src_cookies.exists() {
+        return Ok(false);
+    }
+
+    let dst_dir = desktop_profile_dir(account_id)?;
+    fs::create_dir_all(&dst_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&dst_dir, fs::Permissions::from_mode(0o700));
+    }
+
+    let dst_cookies = dst_dir.join("Cookies");
+    fs::copy(&src_cookies, &dst_cookies).with_context(|| {
+        format!(
+            "Failed to snapshot Claude Desktop cookies from {}",
+            src_cookies.display()
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&dst_cookies, fs::Permissions::from_mode(0o600));
+    }
+
+    Ok(true)
+}
+
+/// Restore Claude Desktop's `Cookies` database and `config.json` auth fields for `account_id`.
+fn restore_desktop_session(
+    account_id: &str,
+    desktop_config_fields: Option<&Value>,
+    has_desktop_cookies: bool,
+) -> Result<()> {
+    let target_dir = claude_desktop_support_dir()?;
+    if !target_dir.exists() {
+        return Ok(());
+    }
+
+    // 1) Restore Cookies SQLite file (clearing any stale journal/wal/shm files)
+    if has_desktop_cookies {
+        let src_cookies = desktop_profile_dir(account_id)?.join("Cookies");
+        if src_cookies.exists() {
+            for sidecar in ["Cookies-journal", "Cookies-wal", "Cookies-shm"] {
+                let p = target_dir.join(sidecar);
+                if p.exists() {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+            let dst_cookies = target_dir.join("Cookies");
+            fs::copy(&src_cookies, &dst_cookies).with_context(|| {
+                format!(
+                    "Failed to restore Claude Desktop cookies to {}",
+                    dst_cookies.display()
+                )
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&dst_cookies, fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+
+    // 2) Restore auth-related keys inside ~/Library/Application Support/Claude/config.json
+    if let Some(fields) = desktop_config_fields.and_then(|v| v.as_object()) {
+        let cfg_path = target_dir.join("config.json");
+        if cfg_path.exists() {
+            if let Ok(content) = fs::read_to_string(&cfg_path) {
+                if let Ok(mut root) = serde_json::from_str::<Value>(&content) {
+                    if let Some(obj) = root.as_object_mut() {
+                        for &key in DESKTOP_CONFIG_AUTH_KEYS {
+                            if let Some(val) = fields.get(key) {
+                                obj.insert(key.to_string(), val.clone());
+                            } else {
+                                obj.remove(key);
+                            }
+                        }
+                        let tmp = cfg_path.with_extension("json.tmp");
+                        if fs::write(&tmp, serde_json::to_string_pretty(&root)?).is_ok() {
+                            let _ = fs::rename(&tmp, &cfg_path);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Read live Claude Code CLI OAuth credentials from ~/.claude/.credentials.json and macOS Keychain,
 /// returning whichever has the fresher `expiresAt` timestamp.
-pub fn read_live_credentials() -> Result<Option<(Value, Option<Value>)>> {
+pub fn read_live_cli_credentials() -> Result<Option<(Value, Option<Value>)>> {
     let file_oauth = read_file_oauth().ok().flatten();
     #[cfg(target_os = "macos")]
     let keychain_oauth = read_keychain_oauth().ok().flatten();
@@ -105,71 +273,79 @@ fn read_claude_json_oauth_account() -> Result<Option<Value>> {
     Ok(parsed.get("oauthAccount").cloned())
 }
 
-/// Write Claude credentials to ~/.claude/.credentials.json, macOS Keychain, and ~/.claude.json.
+/// Write Claude Desktop session and/or Claude Code CLI credentials.
 pub fn write_live_credentials(
-    claude_ai_oauth: &Value,
+    account_id: &str,
+    claude_ai_oauth: Option<&Value>,
     oauth_account: Option<&Value>,
+    desktop_config_fields: Option<&Value>,
+    has_desktop_cookies: bool,
 ) -> Result<()> {
-    // 1) Update ~/.claude/.credentials.json (preserving any other keys like mcpOAuth)
-    let cred_path = claude_credentials_file()?;
-    if let Some(parent) = cred_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut file_root = if cred_path.exists() {
-        fs::read_to_string(&cred_path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .filter(|v| v.is_object())
-            .unwrap_or_else(|| json!({}))
-    } else {
-        json!({})
-    };
-    if let Some(obj) = file_root.as_object_mut() {
-        obj.insert("claudeAiOauth".to_string(), claude_ai_oauth.clone());
-    }
-    fs::write(&cred_path, serde_json::to_string_pretty(&file_root)?)
-        .with_context(|| format!("Failed to write {}", cred_path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&cred_path, fs::Permissions::from_mode(0o600))?;
+    // 1) Restore Claude Desktop session (Cookies + config.json) if captured
+    if has_desktop_cookies || desktop_config_fields.is_some() {
+        restore_desktop_session(account_id, desktop_config_fields, has_desktop_cookies)?;
     }
 
-    // 2) Update macOS Keychain "Claude Code-credentials" (preserving any mcpOAuth key)
-    #[cfg(target_os = "macos")]
-    {
-        let mut kc_root = Command::new("security")
-            .args(["find-generic-password", "-s", CLAUDE_KEYCHAIN_SERVICE, "-w"])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
-            .filter(|v| v.is_object())
-            .unwrap_or_else(|| json!({}));
-        if let Some(obj) = kc_root.as_object_mut() {
-            obj.insert("claudeAiOauth".to_string(), claude_ai_oauth.clone());
+    // 2) Restore Claude Code CLI credentials if this account has them
+    if let Some(cli_oauth) = claude_ai_oauth {
+        let cred_path = claude_credentials_file()?;
+        if let Some(parent) = cred_path.parent() {
+            fs::create_dir_all(parent)?;
         }
-        let kc_payload = serde_json::to_string(&kc_root)?;
-        let acct = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
-        let status = Command::new("security")
-            .args([
-                "add-generic-password",
-                "-U",
-                "-s",
-                CLAUDE_KEYCHAIN_SERVICE,
-                "-a",
-                &acct,
-                "-w",
-                &kc_payload,
-            ])
-            .status()
-            .context("Failed to update Claude Keychain entry")?;
-        if !status.success() {
-            anyhow::bail!("macOS Keychain update for Claude failed");
+        let mut file_root = if cred_path.exists() {
+            fs::read_to_string(&cred_path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .filter(|v| v.is_object())
+                .unwrap_or_else(|| json!({}))
+        } else {
+            json!({})
+        };
+        if let Some(obj) = file_root.as_object_mut() {
+            obj.insert("claudeAiOauth".to_string(), cli_oauth.clone());
+        }
+        fs::write(&cred_path, serde_json::to_string_pretty(&file_root)?)
+            .with_context(|| format!("Failed to write {}", cred_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&cred_path, fs::Permissions::from_mode(0o600))?;
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let mut kc_root = Command::new("security")
+                .args(["find-generic-password", "-s", CLAUDE_KEYCHAIN_SERVICE, "-w"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
+                .filter(|v| v.is_object())
+                .unwrap_or_else(|| json!({}));
+            if let Some(obj) = kc_root.as_object_mut() {
+                obj.insert("claudeAiOauth".to_string(), cli_oauth.clone());
+            }
+            let kc_payload = serde_json::to_string(&kc_root)?;
+            let acct = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
+            let status = Command::new("security")
+                .args([
+                    "add-generic-password",
+                    "-U",
+                    "-s",
+                    CLAUDE_KEYCHAIN_SERVICE,
+                    "-a",
+                    &acct,
+                    "-w",
+                    &kc_payload,
+                ])
+                .status()
+                .context("Failed to update Claude Keychain entry")?;
+            if !status.success() {
+                anyhow::bail!("macOS Keychain update for Claude failed");
+            }
         }
     }
 
-    // 3) Update oauthAccount inside ~/.claude.json if available
     if let Some(acct_val) = oauth_account {
         let state_path = claude_state_file()?;
         if state_path.exists() {
@@ -198,8 +374,16 @@ pub fn extract_email(oauth_account: Option<&Value>) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-pub fn extract_plan(claude_ai_oauth: &Value) -> Option<String> {
-    claude_ai_oauth
+pub fn extract_cli_account_uuid(oauth_account: Option<&Value>) -> Option<String> {
+    oauth_account
+        .and_then(|v| v.get("accountUuid"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn extract_plan(claude_ai_oauth: Option<&Value>) -> Option<String> {
+    claude_ai_oauth?
         .get("subscriptionType")
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_string())
@@ -207,21 +391,45 @@ pub fn extract_plan(claude_ai_oauth: &Value) -> Option<String> {
 }
 
 pub fn import_current_account(name: String) -> Result<ProviderStoredAccount> {
-    let (claude_ai_oauth, oauth_account) = read_live_credentials()?
-        .context("No active Claude Code login found in ~/.claude/.credentials.json or Keychain")?;
-    if claude_ai_oauth
-        .get("accessToken")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .is_none()
-    {
-        anyhow::bail!("Active Claude credentials do not contain an accessToken");
+    let (desktop_uuid, desktop_config_fields) = read_desktop_config_auth().unwrap_or((None, None));
+    let cli_creds = read_live_cli_credentials().ok().flatten();
+
+    let desktop_cookies_exist = claude_desktop_support_dir()
+        .map(|d| d.join("Cookies").exists())
+        .unwrap_or(false);
+
+    if !desktop_cookies_exist && cli_creds.is_none() {
+        anyhow::bail!(
+            "No active Claude Desktop session or Claude Code login found"
+        );
     }
 
-    let email = extract_email(oauth_account.as_ref());
-    let plan_type = extract_plan(&claude_ai_oauth);
+    // Only attach Claude Code CLI OAuth credentials if they belong to the same account
+    // as Claude Desktop (matching accountUuid), or if Claude Desktop isn't signed in.
+    // This prevents inheriting a stale CLI token (and wrong email/plan) when importing
+    // a different Claude Desktop account!
+    let (claude_ai_oauth, oauth_account) = match (desktop_uuid.as_deref(), cli_creds) {
+        (Some(d_uuid), Some((cli_oauth, cli_acct))) => {
+            let cli_uuid = extract_cli_account_uuid(cli_acct.as_ref());
+            if cli_uuid.as_deref() == Some(d_uuid) {
+                (Some(cli_oauth), cli_acct)
+            } else {
+                (None, None)
+            }
+        }
+        (None, Some((cli_oauth, cli_acct))) => (Some(cli_oauth), cli_acct),
+        (_, None) => (None, None),
+    };
 
-    Ok(ProviderStoredAccount::new(
+    let email = extract_email(oauth_account.as_ref()).or_else(|| {
+        desktop_uuid
+            .as_deref()
+            .map(|u| format!("Desktop ({})", &u[..u.len().min(8)]))
+    });
+    let plan_type = extract_plan(claude_ai_oauth.as_ref())
+        .or_else(|| if desktop_cookies_exist { Some("desktop".to_string()) } else { None });
+
+    let mut account = ProviderStoredAccount::new(
         ProviderKind::Claude,
         name,
         email,
@@ -229,8 +437,24 @@ pub fn import_current_account(name: String) -> Result<ProviderStoredAccount> {
         ProviderCredentials::Claude {
             claude_ai_oauth,
             oauth_account,
+            desktop_account_uuid: desktop_uuid,
+            desktop_config_fields,
+            has_desktop_cookies: false,
         },
-    ))
+    );
+
+    if desktop_cookies_exist {
+        let copied = snapshot_desktop_cookies(&account.id)?;
+        if let ProviderCredentials::Claude {
+            ref mut has_desktop_cookies,
+            ..
+        } = account.credentials
+        {
+            *has_desktop_cookies = copied;
+        }
+    }
+
+    Ok(account)
 }
 
 pub fn import_from_file(path: &str, name: String) -> Result<ProviderStoredAccount> {
@@ -247,11 +471,11 @@ pub fn import_from_file(path: &str, name: String) -> Result<ProviderStoredAccoun
         .filter(|s| !s.is_empty())
         .is_none()
     {
-        anyhow::bail!("JSON file does not contain valid Claude OAuth credentials");
+        anyhow::bail!("File does not contain valid Claude OAuth credentials");
     }
     let oauth_account = parsed.get("oauthAccount").cloned();
     let email = extract_email(oauth_account.as_ref());
-    let plan_type = extract_plan(&claude_ai_oauth);
+    let plan_type = extract_plan(Some(&claude_ai_oauth));
 
     Ok(ProviderStoredAccount::new(
         ProviderKind::Claude,
@@ -259,13 +483,16 @@ pub fn import_from_file(path: &str, name: String) -> Result<ProviderStoredAccoun
         email,
         plan_type,
         ProviderCredentials::Claude {
-            claude_ai_oauth,
+            claude_ai_oauth: Some(claude_ai_oauth),
             oauth_account,
+            desktop_account_uuid: None,
+            desktop_config_fields: None,
+            has_desktop_cookies: false,
         },
     ))
 }
 
-/// Sync any live rotated Claude tokens back into the currently active stored account.
+/// Sync any live rotated Claude Desktop cookies / CLI tokens back into the currently active stored account.
 pub fn sync_active_account_from_live() {
     let Ok(mut store) = load_provider_accounts(ProviderKind::Claude) else {
         return;
@@ -273,23 +500,50 @@ pub fn sync_active_account_from_live() {
     let Some(active_id) = store.active_account_id.clone() else {
         return;
     };
-    let Ok(Some((live_oauth, live_account))) = read_live_credentials() else {
-        return;
-    };
-    let live_email = extract_email(live_account.as_ref()).map(|s| s.to_ascii_lowercase());
+
+    let (live_desktop_uuid, live_desktop_cfg) =
+        read_desktop_config_auth().unwrap_or((None, None));
+    let live_cli = read_live_cli_credentials().ok().flatten();
 
     if let Some(account) = store.accounts.iter_mut().find(|a| a.id == active_id) {
-        let stored_email = account.email.as_deref().map(|s| s.to_ascii_lowercase());
-        if stored_email.is_none() || live_email.is_none() || stored_email == live_email {
-            account.credentials = ProviderCredentials::Claude {
-                claude_ai_oauth: live_oauth,
-                oauth_account: live_account.or_else(|| match &account.credentials {
-                    ProviderCredentials::Claude { oauth_account, .. } => oauth_account.clone(),
-                    _ => None,
-                }),
-            };
-            let _ = save_provider_accounts(ProviderKind::Claude, &store);
+        if let ProviderCredentials::Claude {
+            ref mut claude_ai_oauth,
+            ref mut oauth_account,
+            ref mut desktop_account_uuid,
+            ref mut desktop_config_fields,
+            ref mut has_desktop_cookies,
+        } = account.credentials
+        {
+            // Sync Desktop session only if UUID matches (or wasn't recorded yet)
+            if desktop_account_uuid.is_none()
+                || live_desktop_uuid.is_none()
+                || desktop_account_uuid == &live_desktop_uuid
+            {
+                if let Ok(true) = snapshot_desktop_cookies(&active_id) {
+                    *has_desktop_cookies = true;
+                }
+                if live_desktop_cfg.is_some() {
+                    *desktop_config_fields = live_desktop_cfg;
+                }
+                if desktop_account_uuid.is_none() {
+                    *desktop_account_uuid = live_desktop_uuid.clone();
+                }
+            }
+
+            // Sync CLI credentials only if emails/UUIDs match
+            if let Some((live_oauth, live_acct)) = live_cli {
+                let stored_uuid = extract_cli_account_uuid(oauth_account.as_ref())
+                    .or_else(|| desktop_account_uuid.clone());
+                let live_uuid = extract_cli_account_uuid(live_acct.as_ref());
+                if stored_uuid.is_none() || live_uuid.is_none() || stored_uuid == live_uuid {
+                    *claude_ai_oauth = Some(live_oauth);
+                    if live_acct.is_some() {
+                        *oauth_account = live_acct;
+                    }
+                }
+            }
         }
+        let _ = save_provider_accounts(ProviderKind::Claude, &store);
     }
 }
 
@@ -298,12 +552,19 @@ async fn refresh_claude_tokens(account: &ProviderStoredAccount) -> Result<Provid
     let ProviderCredentials::Claude {
         ref claude_ai_oauth,
         ref oauth_account,
+        ref desktop_account_uuid,
+        ref desktop_config_fields,
+        has_desktop_cookies,
     } = account.credentials
     else {
         anyhow::bail!("Invalid credential type for Claude");
     };
 
-    let refresh_token = claude_ai_oauth
+    let Some(cli_oauth) = claude_ai_oauth.as_ref() else {
+        anyhow::bail!("No Claude Code OAuth token stored for this account");
+    };
+
+    let refresh_token = cli_oauth
         .get("refreshToken")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
@@ -343,7 +604,7 @@ async fn refresh_claude_tokens(account: &ProviderStoredAccount) -> Result<Provid
         .unwrap_or(3600);
     let new_expires_at_ms = (Utc::now().timestamp() + expires_in) * 1000;
 
-    let mut updated_oauth = claude_ai_oauth.clone();
+    let mut updated_oauth = cli_oauth.clone();
     if let Some(obj) = updated_oauth.as_object_mut() {
         obj.insert("accessToken".to_string(), json!(new_access));
         obj.insert("refreshToken".to_string(), json!(new_refresh));
@@ -351,21 +612,29 @@ async fn refresh_claude_tokens(account: &ProviderStoredAccount) -> Result<Provid
     }
 
     let new_creds = ProviderCredentials::Claude {
-        claude_ai_oauth: updated_oauth.clone(),
+        claude_ai_oauth: Some(updated_oauth.clone()),
         oauth_account: oauth_account.clone(),
+        desktop_account_uuid: desktop_account_uuid.clone(),
+        desktop_config_fields: desktop_config_fields.clone(),
+        has_desktop_cookies,
     };
     let updated = update_provider_account_credentials(
         ProviderKind::Claude,
         &account.id,
         new_creds,
         None,
-        extract_plan(&updated_oauth),
+        extract_plan(Some(&updated_oauth)),
     )?;
 
-    // Also mirror refreshed tokens to live storage if this account is active
     if let Ok(store) = load_provider_accounts(ProviderKind::Claude) {
         if store.active_account_id.as_deref() == Some(account.id.as_str()) {
-            let _ = write_live_credentials(&updated_oauth, oauth_account.as_ref());
+            let _ = write_live_credentials(
+                &account.id,
+                Some(&updated_oauth),
+                oauth_account.as_ref(),
+                None,
+                false,
+            );
         }
     }
 
@@ -383,7 +652,11 @@ async fn ensure_fresh_access_token(
         anyhow::bail!("Invalid credential type for Claude");
     };
 
-    let expires_at_ms = claude_ai_oauth
+    let Some(cli_oauth) = claude_ai_oauth.as_ref() else {
+        anyhow::bail!("Desktop-only session — sign in to Claude Code CLI to check quota or warm up.");
+    };
+
+    let expires_at_ms = cli_oauth
         .get("expiresAt")
         .and_then(|v| v.as_i64())
         .unwrap_or(0);
@@ -406,7 +679,8 @@ async fn ensure_fresh_access_token(
         anyhow::bail!("Invalid credential type for Claude");
     };
     let token = claude_ai_oauth
-        .get("accessToken")
+        .as_ref()
+        .and_then(|v| v.get("accessToken"))
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .context("Missing Claude accessToken")?
@@ -417,7 +691,12 @@ async fn ensure_fresh_access_token(
 
 /// Fetch Claude OAuth 5h and 7d quota remaining via `GET /api/oauth/usage`.
 pub async fn get_usage(account: &ProviderStoredAccount) -> Result<UsageInfo> {
-    let (working_account, access_token) = ensure_fresh_access_token(account).await?;
+    let (working_account, access_token) = match ensure_fresh_access_token(account).await {
+        Ok(res) => res,
+        Err(e) => {
+            return Ok(UsageInfo::error(account.id.clone(), e.to_string()));
+        }
+    };
     let client = reqwest::Client::new();
 
     let mut resp = send_usage_request(&client, &access_token).await?;
@@ -425,11 +704,11 @@ pub async fn get_usage(account: &ProviderStoredAccount) -> Result<UsageInfo> {
         match refresh_claude_tokens(&working_account).await {
             Ok(refreshed) => {
                 if let ProviderCredentials::Claude {
-                    ref claude_ai_oauth,
+                    claude_ai_oauth: Some(ref cli_oauth),
                     ..
                 } = refreshed.credentials
                 {
-                    if let Some(tok) = claude_ai_oauth.get("accessToken").and_then(|v| v.as_str()) {
+                    if let Some(tok) = cli_oauth.get("accessToken").and_then(|v| v.as_str()) {
                         resp = send_usage_request(&client, tok).await?;
                     }
                 }
@@ -441,6 +720,12 @@ pub async fn get_usage(account: &ProviderStoredAccount) -> Result<UsageInfo> {
     }
 
     let status = resp.status();
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        return Ok(UsageInfo::error(
+            account.id.clone(),
+            "Rate limited (429) — try again in a minute.".to_string(),
+        ));
+    }
     if !status.is_success() {
         return Ok(UsageInfo::error(
             account.id.clone(),
@@ -507,11 +792,11 @@ pub async fn warmup(account: &ProviderStoredAccount) -> Result<()> {
     if resp.status() == StatusCode::UNAUTHORIZED {
         let refreshed = refresh_claude_tokens(&working_account).await?;
         if let ProviderCredentials::Claude {
-            ref claude_ai_oauth,
+            claude_ai_oauth: Some(ref cli_oauth),
             ..
         } = refreshed.credentials
         {
-            if let Some(tok) = claude_ai_oauth.get("accessToken").and_then(|v| v.as_str()) {
+            if let Some(tok) = cli_oauth.get("accessToken").and_then(|v| v.as_str()) {
                 resp = send_warmup_request(&client, tok).await?;
             }
         }

@@ -52,11 +52,21 @@ pub enum ProviderCredentials {
         payload: serde_json::Value,
     },
     Claude {
-        /// Full `claudeAiOauth` object from `~/.claude/.credentials.json` or Keychain `Claude Code-credentials`
-        claude_ai_oauth: serde_json::Value,
+        /// Optional `claudeAiOauth` object from `~/.claude/.credentials.json` or Keychain `Claude Code-credentials`
+        #[serde(default)]
+        claude_ai_oauth: Option<serde_json::Value>,
         /// Optional `oauthAccount` object from `~/.claude.json`
         #[serde(default)]
         oauth_account: Option<serde_json::Value>,
+        /// Optional Claude Desktop account UUID (`lastKnownAccountUuid` from `config.json`)
+        #[serde(default)]
+        desktop_account_uuid: Option<String>,
+        /// Optional snapshot of Claude Desktop `config.json` auth fields (`oauth:tokenCache`, `bootSideSessions`, etc.)
+        #[serde(default)]
+        desktop_config_fields: Option<serde_json::Value>,
+        /// Whether a Claude Desktop `Cookies` snapshot is stored under `~/.codex-switcher/claude_desktop_profiles/<id>/`
+        #[serde(default)]
+        has_desktop_cookies: bool,
     },
 }
 

@@ -10,9 +10,9 @@ import type {
 } from "../types";
 import { invokeBackend } from "../lib/platform";
 
-export function useProviderAccounts(provider: ExternalProvider) {
+export function useProviderAccounts(provider: ExternalProvider | null) {
   const [accounts, setAccounts] = useState<ProviderAccountWithUsage[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [processInfo, setProcessInfo] = useState<ProviderProcessInfo | null>(null);
   const accountsRef = useRef<ProviderAccountWithUsage[]>([]);
@@ -41,6 +41,7 @@ export function useProviderAccounts(provider: ExternalProvider) {
 
   const loadAccounts = useCallback(
     async (preserveUsage = false) => {
+      if (!provider) return [];
       try {
         setLoading(true);
         setError(null);
@@ -75,6 +76,7 @@ export function useProviderAccounts(provider: ExternalProvider) {
 
   const refreshSingleUsage = useCallback(
     async (accountId: string) => {
+      if (!provider) return null;
       setAccounts((prev) =>
         prev.map((a) => (a.id === accountId ? { ...a, usageLoading: true } : a))
       );
@@ -117,6 +119,7 @@ export function useProviderAccounts(provider: ExternalProvider) {
 
   const refreshUsage = useCallback(
     async (list?: ProviderAccountInfo[] | ProviderAccountWithUsage[]) => {
+      if (!provider) return;
       const targets = list ?? accountsRef.current;
       if (targets.length === 0) return;
 
@@ -165,6 +168,7 @@ export function useProviderAccounts(provider: ExternalProvider) {
   );
 
   const checkProcesses = useCallback(async () => {
+    if (!provider) return null;
     try {
       const info = await invokeBackend<ProviderProcessInfo>(
         "provider_check_processes",
@@ -180,6 +184,9 @@ export function useProviderAccounts(provider: ExternalProvider) {
 
   const killProcesses = useCallback(
     async (forceClose = false) => {
+      if (!provider) {
+        return { targeted_count: 0, killed_pids: [], failed_pids: [] };
+      }
       const result = await invokeBackend<KillProviderProcessesResult>(
         "provider_kill_processes",
         { provider, forceClose }
@@ -191,6 +198,7 @@ export function useProviderAccounts(provider: ExternalProvider) {
   );
 
   const openApp = useCallback(async () => {
+    if (!provider) return;
     await invokeBackend("provider_open_app", { provider });
     setTimeout(() => {
       void checkProcesses();
@@ -199,32 +207,35 @@ export function useProviderAccounts(provider: ExternalProvider) {
 
   const importCurrent = useCallback(
     async (name: string) => {
+      if (!provider) throw new Error("No provider selected");
       const created = await invokeBackend<ProviderAccountInfo>(
         "provider_import_current",
         { provider, name }
       );
-      const list = await loadAccounts(true);
-      await refreshUsage(list);
+      await loadAccounts(true);
+      void refreshSingleUsage(created.id).catch(() => {});
       return created;
     },
-    [loadAccounts, provider, refreshUsage]
+    [loadAccounts, provider, refreshSingleUsage]
   );
 
   const importFromFile = useCallback(
     async (path: string, name: string) => {
+      if (!provider) throw new Error("No provider selected");
       const created = await invokeBackend<ProviderAccountInfo>(
         "provider_import_file",
         { provider, path, name }
       );
-      const list = await loadAccounts(true);
-      await refreshUsage(list);
+      await loadAccounts(true);
+      void refreshSingleUsage(created.id).catch(() => {});
       return created;
     },
-    [loadAccounts, provider, refreshUsage]
+    [loadAccounts, provider, refreshSingleUsage]
   );
 
   const switchAccount = useCallback(
     async (accountId: string) => {
+      if (!provider) return;
       await invokeBackend("provider_switch_account", { provider, accountId });
       await loadAccounts(true);
     },
@@ -233,6 +244,7 @@ export function useProviderAccounts(provider: ExternalProvider) {
 
   const deleteAccount = useCallback(
     async (accountId: string) => {
+      if (!provider) return;
       await invokeBackend("provider_delete_account", { provider, accountId });
       await loadAccounts(true);
     },
@@ -241,6 +253,7 @@ export function useProviderAccounts(provider: ExternalProvider) {
 
   const renameAccount = useCallback(
     async (accountId: string, newName: string) => {
+      if (!provider) return;
       await invokeBackend("provider_rename_account", {
         provider,
         accountId,
@@ -253,18 +266,32 @@ export function useProviderAccounts(provider: ExternalProvider) {
 
   const warmupAccount = useCallback(
     async (accountId: string) => {
+      if (!provider) return;
       await invokeBackend("provider_warmup_account", { provider, accountId });
     },
     [provider]
   );
 
   const warmupAllAccounts = useCallback(async () => {
+    if (!provider) {
+      return { total_accounts: 0, warmed_accounts: 0, failed_account_ids: [] };
+    }
     return await invokeBackend<WarmupSummary>("provider_warmup_all_accounts", {
       provider,
     });
   }, [provider]);
 
   useEffect(() => {
+    if (!provider) {
+      setAccounts([]);
+      setProcessInfo(null);
+      setError(null);
+      setLoading(false);
+      return;
+    }
+
+    setAccounts([]);
+    setProcessInfo(null);
     void loadAccounts().then((list) => {
       if (list.length > 0) {
         void refreshUsage(list);
@@ -275,7 +302,7 @@ export function useProviderAccounts(provider: ExternalProvider) {
       void checkProcesses();
     }, 5000);
     return () => clearInterval(procInterval);
-  }, [checkProcesses, loadAccounts, refreshUsage]);
+  }, [checkProcesses, loadAccounts, provider, refreshUsage]);
 
   return {
     accounts,

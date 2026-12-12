@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { useAccounts } from "./hooks/useAccounts";
+import { useProviderAccounts } from "./hooks/useProviderAccounts";
 import { useDesktopReopen } from "./hooks/useDesktopReopen";
 import { useCodexClosePreference } from "./hooks/useCodexClosePreference";
 import { SessionRecoveryPanel } from "./components/SessionRecoveryPanel";
@@ -205,6 +206,15 @@ function App() {
   } = useAccounts();
 
   const [activeProvider, setActiveProvider] = useState<ProviderTab>("codex");
+  const activeExternalProvider = activeProvider === "codex" ? null : activeProvider;
+  const providerState = useProviderAccounts(activeExternalProvider);
+  const [providerMaskedIds, setProviderMaskedIds] = useState<Set<string>>(new Set());
+  const [providerAddOpen, setProviderAddOpen] = useState(false);
+  const [providerCloseOpen, setProviderCloseOpen] = useState(false);
+  const [providerPendingSwitchId, setProviderPendingSwitchId] = useState<string | null>(null);
+  const [providerRefreshing, setProviderRefreshing] = useState(false);
+  const [providerWarmingAll, setProviderWarmingAll] = useState(false);
+  const [providerOpeningApp, setProviderOpeningApp] = useState(false);
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [isConfigModalOpen, setIsConfigModalOpen] = useState(false);
   const [configModalMode, setConfigModalMode] = useState<"slim_export" | "slim_import">(
@@ -1588,6 +1598,64 @@ function App() {
                       {isOpeningCodex ? "Opening..." : "Open Codex"}
                     </button>
                   )}
+                  {activeExternalProvider && providerState.processInfo && (() => {
+                    const appLabel = activeExternalProvider === "antigravity" ? "Antigravity" : "Claude";
+                    const pRunning = providerState.processInfo.count > 0;
+                    return (
+                      <>
+                        <div className="inline-flex items-center gap-1">
+                          <span
+                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs border ${pRunning
+                                ? "bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-900/30 dark:text-amber-300 dark:border-amber-700"
+                                : "bg-green-50 text-green-700 border-green-200 dark:bg-green-900/30 dark:text-green-300 dark:border-green-700"
+                              }`}
+                          >
+                            <span
+                              className={`inline-block w-1.5 h-1.5 rounded-full ${pRunning ? "bg-amber-500" : "bg-green-500"
+                                }`}
+                            ></span>
+                            <span>
+                              {pRunning
+                                ? `${providerState.processInfo.count} ${appLabel} running`
+                                : `0 ${appLabel} running`}
+                            </span>
+                          </span>
+                          {pRunning && (
+                            <button
+                              onClick={() => {
+                                setProviderPendingSwitchId(null);
+                                setProviderCloseOpen(true);
+                              }}
+                              className="inline-flex items-center rounded-md border border-red-200 bg-red-50 px-2 py-0.5 text-xs font-medium text-red-700 transition-colors hover:bg-red-100 disabled:opacity-50 dark:border-red-800 dark:bg-red-900/20 dark:text-red-300 dark:hover:bg-red-900/30"
+                              title={`Close running ${appLabel} processes`}
+                            >
+                              Close
+                            </button>
+                          )}
+                        </div>
+                        {isTauriRuntime() && !pRunning && (
+                          <button
+                            onClick={async () => {
+                              setProviderOpeningApp(true);
+                              try {
+                                await providerState.openApp();
+                                showWarmupToast(`${appLabel} opened.`);
+                              } catch (err) {
+                                showWarmupToast(`Open ${appLabel} failed: ${formatWarmupError(err)}`, true);
+                              } finally {
+                                setProviderOpeningApp(false);
+                              }
+                            }}
+                            disabled={providerOpeningApp}
+                            className="inline-flex items-center rounded-md border border-green-200 bg-green-50 px-2 py-0.5 text-xs font-medium text-green-700 transition-colors hover:bg-green-100 disabled:opacity-50 dark:border-green-800 dark:bg-green-900/20 dark:text-green-300 dark:hover:bg-green-900/30"
+                            title={`Open ${appLabel} app`}
+                          >
+                            {providerOpeningApp ? "Opening..." : `Open ${appLabel}`}
+                          </button>
+                        )}
+                      </>
+                    );
+                  })()}
                 </div>
               </div>
             </div>
@@ -1659,6 +1727,83 @@ function App() {
               )}
               </>
               )}
+              {activeExternalProvider && (() => {
+                const pAllMasked =
+                  providerState.accounts.length > 0 &&
+                  providerState.accounts.every((a) => providerMaskedIds.has(a.id));
+                return (
+                  <>
+                    <button
+                      onClick={() => {
+                        setProviderMaskedIds((prev) => {
+                          const shouldMask = !providerState.accounts.every((a) => prev.has(a.id));
+                          return shouldMask
+                            ? new Set(providerState.accounts.map((a) => a.id))
+                            : new Set();
+                        });
+                      }}
+                      className="flex h-10 w-10 items-center justify-center rounded-lg bg-gray-100 text-gray-700 transition-colors hover:bg-gray-200 dark:bg-gray-800 dark:text-gray-200 dark:hover:bg-gray-700 shrink-0"
+                      title={pAllMasked ? "Show all account names and emails" : "Hide all account names and emails"}
+                    >
+                      {pAllMasked ? (
+                        <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13.875 18.825A10.05 10.05 0 0112 19c-4.478 0-8.268-2.943-9.543-7a9.97 9.97 0 011.563-3.029m5.858.908a3 3 0 114.243 4.243M9.878 9.878l4.242 4.242M9.88 9.88l-3.29-3.29m7.532 7.532l3.29 3.29M3 3l3.59 3.59m0 0A9.953 9.953 0 0112 5c4.478 0 8.268 2.943 9.543 7a10.025 10.025 0 01-4.132 5.411m0 0L21 21" />
+                        </svg>
+                      ) : (
+                        <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
+                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z" />
+                        </svg>
+                      )}
+                    </button>
+                    <button
+                      onClick={async () => {
+                        setProviderRefreshing(true);
+                        try {
+                          await providerState.refreshUsage();
+                          setRefreshSuccess(true);
+                          setTimeout(() => setRefreshSuccess(false), 2000);
+                        } finally {
+                          setProviderRefreshing(false);
+                        }
+                      }}
+                      disabled={providerRefreshing || providerState.accounts.length === 0}
+                      className="flex h-10 w-10 items-center justify-center rounded-lg bg-gray-100 text-gray-700 transition-colors hover:bg-gray-200 disabled:opacity-50 dark:bg-gray-800 dark:text-gray-200 dark:hover:bg-gray-700 shrink-0"
+                      title={providerRefreshing ? "Refreshing all usage" : "Refresh all usage"}
+                    >
+                      <span className={providerRefreshing ? "animate-spin inline-block" : ""}>↻</span>
+                    </button>
+                    <button
+                      onClick={async () => {
+                        setProviderWarmingAll(true);
+                        try {
+                          const summary = await providerState.warmupAllAccounts();
+                          if (summary.total_accounts === 0) {
+                            showWarmupToast("No accounts available for warm-up", true);
+                          } else if (summary.failed_account_ids.length === 0) {
+                            showWarmupToast(`Warm-up sent for all ${summary.warmed_accounts} account${summary.warmed_accounts === 1 ? "" : "s"}`);
+                          } else {
+                            showWarmupToast(`Warmed ${summary.warmed_accounts}/${summary.total_accounts}. Failed: ${summary.failed_account_ids.length}`, true);
+                          }
+                        } catch (err) {
+                          showWarmupToast(`Warm-up all failed: ${formatWarmupError(err)}`, true);
+                        } finally {
+                          setProviderWarmingAll(false);
+                        }
+                      }}
+                      disabled={providerWarmingAll || providerState.accounts.length === 0}
+                      className={`flex h-10 w-10 items-center justify-center rounded-lg transition-colors disabled:opacity-50 shrink-0 ${
+                        providerWarmingAll
+                          ? "bg-amber-100 text-amber-500 dark:bg-amber-900/30 dark:text-amber-300"
+                          : "bg-amber-50 text-amber-700 hover:bg-amber-100 dark:bg-amber-900/20 dark:text-amber-300 dark:hover:bg-amber-900/40"
+                      }`}
+                      title={providerWarmingAll ? "Warming up all accounts" : "Warm up all accounts"}
+                    >
+                      <span className={providerWarmingAll ? "animate-pulse" : ""}>⚡</span>
+                    </button>
+                  </>
+                );
+              })()}
 
               <div className="relative" ref={navMenuRef}>
                 <button
@@ -1862,6 +2007,14 @@ function App() {
                 )}
               </div>
               )}
+              {activeExternalProvider && (
+                <button
+                  onClick={() => setProviderAddOpen(true)}
+                  className="h-10 px-4 py-2 text-sm font-medium rounded-lg bg-gray-900 text-white transition-colors hover:bg-gray-800 dark:bg-black dark:hover:bg-neutral-900 shrink-0 whitespace-nowrap"
+                >
+                  + Account
+                </button>
+              )}
             </div>
           </div>
 
@@ -1896,8 +2049,42 @@ function App() {
 
       {/* Main Content */}
       <main className="max-w-5xl mx-auto px-6 pt-4 pb-8">
-        {activeProvider !== "codex" ? (
-          <ProviderTabView key={activeProvider} provider={activeProvider} />
+        {activeExternalProvider ? (
+          <ProviderTabView
+            key={activeExternalProvider}
+            provider={activeExternalProvider}
+            accounts={providerState.accounts}
+            loading={providerState.loading}
+            error={providerState.error}
+            processInfo={providerState.processInfo}
+            maskedIds={providerMaskedIds}
+            isWarmingAll={providerWarmingAll}
+            isAddOpen={providerAddOpen}
+            setIsAddOpen={setProviderAddOpen}
+            closeModalOpen={providerCloseOpen}
+            setCloseModalOpen={setProviderCloseOpen}
+            pendingSwitchId={providerPendingSwitchId}
+            setPendingSwitchId={setProviderPendingSwitchId}
+            onToggleMask={(id) =>
+              setProviderMaskedIds((prev) => {
+                const next = new Set(prev);
+                if (next.has(id)) next.delete(id);
+                else next.add(id);
+                return next;
+              })
+            }
+            onRefreshSingle={providerState.refreshSingleUsage}
+            onCheckProcesses={providerState.checkProcesses}
+            onKillProcesses={providerState.killProcesses}
+            onOpenApp={providerState.openApp}
+            onImportCurrent={providerState.importCurrent}
+            onImportFile={providerState.importFromFile}
+            onSwitchAccount={providerState.switchAccount}
+            onDeleteAccount={providerState.deleteAccount}
+            onRenameAccount={providerState.renameAccount}
+            onWarmupAccount={providerState.warmupAccount}
+            showToast={showWarmupToast}
+          />
         ) : (
         <>
         {recoveryState && (
