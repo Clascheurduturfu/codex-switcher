@@ -761,6 +761,7 @@ pub async fn get_usage(account: &ProviderStoredAccount) -> Result<UsageInfo> {
             .and_then(|v| v.as_f64()),
         secondary_window_minutes: secondary.map(|_| 10080),
         secondary_resets_at: parse_reset(secondary),
+        windows: None,
         has_credits: None,
         unlimited_credits: None,
         credits_balance: None,

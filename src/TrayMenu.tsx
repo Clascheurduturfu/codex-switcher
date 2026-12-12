@@ -187,6 +187,13 @@ function TrayMenu() {
               accountId: account.id,
             });
             setProviderUsageById((prev) => ({ ...prev, [account.id]: usage }));
+            if (usage.plan_type) {
+              setProviderAccounts((prev) =>
+                prev.map((a) =>
+                  a.id === account.id ? { ...a, plan_type: usage.plan_type } : a
+                )
+              );
+            }
           } catch (err) {
             setProviderUsageById((prev) => ({
               ...prev,
@@ -695,25 +702,32 @@ function TrayMenu() {
               activeTab === "antigravity" ? "Claude & GPT" : "Weekly";
             const windows =
               usage && !usage.error
-                ? ([
-                    {
-                      label: primaryLabel,
-                      used: usage.primary_used_percent,
-                      resetAt: usage.primary_resets_at,
-                      isWeekly: false,
-                    },
-                    {
-                      label: secondaryLabel,
-                      used: usage.secondary_used_percent,
-                      resetAt: usage.secondary_resets_at,
-                      isWeekly: (usage.secondary_window_minutes ?? 0) >= 1440,
-                    },
-                  ].filter((w) => w.used != null) as {
-                    label: string;
-                    used: number;
-                    resetAt: number | null;
-                    isWeekly: boolean;
-                  }[])
+                ? usage.windows && usage.windows.length > 0
+                  ? usage.windows.map((w) => ({
+                      label: w.label,
+                      used: w.used_percent,
+                      resetAt: w.resets_at,
+                      isWeekly: (w.window_minutes ?? 0) >= 1440,
+                    }))
+                  : ([
+                      {
+                        label: primaryLabel,
+                        used: usage.primary_used_percent,
+                        resetAt: usage.primary_resets_at,
+                        isWeekly: (usage.primary_window_minutes ?? 0) >= 1440,
+                      },
+                      {
+                        label: secondaryLabel,
+                        used: usage.secondary_used_percent,
+                        resetAt: usage.secondary_resets_at,
+                        isWeekly: (usage.secondary_window_minutes ?? 0) >= 1440,
+                      },
+                    ].filter((w) => w.used != null) as {
+                      label: string;
+                      used: number;
+                      resetAt: number | null;
+                      isWeekly: boolean;
+                    }[])
                 : [];
 
             return (

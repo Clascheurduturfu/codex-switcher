@@ -31,6 +31,7 @@ export function useProviderAccounts(provider: ExternalProvider | null) {
       secondary_used_percent: null,
       secondary_window_minutes: null,
       secondary_resets_at: null,
+      windows: null,
       has_credits: null,
       unlimited_credits: null,
       credits_balance: null,
@@ -268,18 +269,23 @@ export function useProviderAccounts(provider: ExternalProvider | null) {
     async (accountId: string) => {
       if (!provider) return;
       await invokeBackend("provider_warmup_account", { provider, accountId });
+      await refreshSingleUsage(accountId).catch(() => {});
     },
-    [provider]
+    [provider, refreshSingleUsage]
   );
 
   const warmupAllAccounts = useCallback(async () => {
     if (!provider) {
       return { total_accounts: 0, warmed_accounts: 0, failed_account_ids: [] };
     }
-    return await invokeBackend<WarmupSummary>("provider_warmup_all_accounts", {
+    const summary = await invokeBackend<WarmupSummary>("provider_warmup_all_accounts", {
       provider,
     });
-  }, [provider]);
+    if (summary.warmed_accounts > 0) {
+      void refreshUsage();
+    }
+    return summary;
+  }, [provider, refreshUsage]);
 
   useEffect(() => {
     if (!provider) {

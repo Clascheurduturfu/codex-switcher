@@ -16,7 +16,10 @@ function formatResetTime(resetAt: number | null | undefined): string {
   if (diff <= 0) return "now";
   if (diff < 60) return `${diff}s`;
   if (diff < 3600) return `${Math.floor(diff / 60)}m`;
-  return `${Math.floor(diff / 3600)}h ${Math.floor((diff % 3600) / 60)}m`;
+  if (diff < 86_400) {
+    return `${Math.floor(diff / 3600)}h ${Math.floor((diff % 3600) / 60)}m`;
+  }
+  return `${Math.floor(diff / 86_400)}d ${Math.floor((diff % 86_400) / 3600)}h`;
 }
 
 function formatExactResetTime(resetAt: number | null | undefined): string {
@@ -133,10 +136,11 @@ export function UsageBar({
     );
   }
 
+  const multiWindows = usage.windows && usage.windows.length > 0 ? usage.windows : null;
   const hasPrimary = usage.primary_used_percent !== null && usage.primary_used_percent !== undefined;
   const hasSecondary = usage.secondary_used_percent !== null && usage.secondary_used_percent !== undefined;
 
-  if (!hasPrimary && !hasSecondary) {
+  if (!multiWindows && !hasPrimary && !hasSecondary) {
     return (
       <div className="text-xs text-gray-400 dark:text-gray-500 italic py-1">
         No rate limit data
@@ -146,23 +150,38 @@ export function UsageBar({
 
   return (
     <div className="space-y-2">
-      {hasPrimary && (
-        <RateLimitBar
-          label="5h Limit"
-          explicitLabel={primaryLabel}
-          usedPercent={usage.primary_used_percent!}
-          windowMinutes={usage.primary_window_minutes}
-          resetsAt={usage.primary_resets_at}
-        />
-      )}
-      {hasSecondary && (
-        <RateLimitBar
-          label="Weekly Limit"
-          explicitLabel={secondaryLabel}
-          usedPercent={usage.secondary_used_percent!}
-          windowMinutes={usage.secondary_window_minutes}
-          resetsAt={usage.secondary_resets_at}
-        />
+      {multiWindows ? (
+        multiWindows.map((win) => (
+          <RateLimitBar
+            key={win.id}
+            label={win.label}
+            explicitLabel={win.label}
+            usedPercent={win.used_percent}
+            windowMinutes={win.window_minutes}
+            resetsAt={win.resets_at}
+          />
+        ))
+      ) : (
+        <>
+          {hasPrimary && (
+            <RateLimitBar
+              label="5h Limit"
+              explicitLabel={primaryLabel}
+              usedPercent={usage.primary_used_percent!}
+              windowMinutes={usage.primary_window_minutes}
+              resetsAt={usage.primary_resets_at}
+            />
+          )}
+          {hasSecondary && (
+            <RateLimitBar
+              label="Weekly Limit"
+              explicitLabel={secondaryLabel}
+              usedPercent={usage.secondary_used_percent!}
+              windowMinutes={usage.secondary_window_minutes}
+              resetsAt={usage.secondary_resets_at}
+            />
+          )}
+        </>
       )}
       {usage.credits_balance && (
         <div className="text-xs text-gray-500 dark:text-gray-400">

@@ -18,7 +18,7 @@ use crate::providers::types::{
     KillProviderProcessesResult, ProviderCredentials, ProviderKind, ProviderProcessInfo,
     ProviderStoredAccount,
 };
-use crate::types::UsageInfo;
+use crate::types::{UsageInfo, UsageWindow};
 
 const GO_KEYRING_BASE64_PREFIX: &str = "go-keyring-base64:";
 const CLOUDCODE_BASE_URL: &str = "https://cloudcode-pa.googleapis.com";
@@ -252,16 +252,12 @@ pub fn import_current_account(name: String) -> Result<ProviderStoredAccount> {
         anyhow::bail!("Active Antigravity credentials do not contain an access_token");
     }
     let email = extract_email(&payload);
-    let plan_type = payload
-        .get("auth_method")
-        .and_then(|v| v.as_str())
-        .map(String::from);
 
     Ok(ProviderStoredAccount::new(
         ProviderKind::Antigravity,
         name,
         email,
-        plan_type,
+        None,
         ProviderCredentials::Antigravity { payload },
     ))
 }
@@ -278,16 +274,12 @@ pub fn import_from_file(path: &str, name: String) -> Result<ProviderStoredAccoun
         .get("id_token_email")
         .and_then(|v| v.as_str())
         .map(String::from);
-    let plan_type = payload
-        .get("auth_method")
-        .and_then(|v| v.as_str())
-        .map(String::from);
 
     Ok(ProviderStoredAccount::new(
         ProviderKind::Antigravity,
         name,
         email,
-        plan_type,
+        None,
         ProviderCredentials::Antigravity { payload },
     ))
 }
@@ -399,7 +391,10 @@ pub async fn get_usage(account: &ProviderStoredAccount) -> Result<UsageInfo> {
     let client = reqwest::Client::new();
 
     // 1) Fetch plan/tier info via loadCodeAssist (best-effort)
-    let mut detected_plan = account.plan_type.clone();
+    let mut detected_plan = account
+        .plan_type
+        .clone()
+        .filter(|p| !p.eq_ignore_ascii_case("consumer"));
     if let Ok(resp) = client
         .post(format!("{CLOUDCODE_BASE_URL}/v1internal:loadCodeAssist"))
         .header("Authorization", format!("Bearer {access_token}"))
@@ -475,10 +470,10 @@ pub async fn get_usage(account: &ProviderStoredAccount) -> Result<UsageInfo> {
         .await
         .context("Failed to parse Antigravity quota response")?;
 
-    let (gemini_used, gemini_reset, mut partner_used, mut partner_reset) = parse_model_quotas(&body);
-    let mut partner_window_minutes = partner_used.map(|_| 300);
+    let (gemini_used, gemini_reset, partner_used, partner_reset) = parse_model_quotas(&body);
+    let mut windows: Vec<UsageWindow> = Vec::new();
 
-    // 3) Fetch weekly + 5h summary buckets (including Claude & GPT weekly limit) via retrieveUserQuotaSummary
+    // 3) Fetch weekly + 5h summary buckets (Gemini + Claude & GPT) via retrieveUserQuotaSummary
     if let Ok(summary_resp) = client
         .post(format!(
             "{CLOUDCODE_BASE_URL}/v1internal:retrieveUserQuotaSummary"
@@ -491,26 +486,63 @@ pub async fn get_usage(account: &ProviderStoredAccount) -> Result<UsageInfo> {
     {
         if summary_resp.status().is_success() {
             if let Ok(summary_body) = summary_resp.json::<Value>().await {
-                if let Some((weekly_used, weekly_reset, weekly_mins)) =
-                    parse_partner_summary_quota(&summary_body)
-                {
-                    partner_used = Some(weekly_used);
-                    partner_reset = weekly_reset.or(partner_reset);
-                    partner_window_minutes = Some(weekly_mins);
-                }
+                windows = parse_summary_quota_windows(
+                    &summary_body,
+                    detected_plan.as_deref(),
+                    partner_used.is_some(),
+                );
             }
         }
     }
 
+    let primary = windows
+        .iter()
+        .find(|w| w.id.starts_with("gemini"))
+        .or_else(|| windows.first());
+    let secondary = windows
+        .iter()
+        .find(|w| w.id.starts_with("3p") || w.id.starts_with("partner"));
+
+    let final_primary_used = primary.map(|w| w.used_percent).or(gemini_used);
+    let final_primary_window = primary
+        .and_then(|w| w.window_minutes)
+        .or_else(|| gemini_used.map(|_| 300));
+    let final_primary_reset = primary.and_then(|w| w.resets_at).or(gemini_reset);
+
+    let is_free = detected_plan
+        .as_deref()
+        .map(|p| p.eq_ignore_ascii_case("free"))
+        .unwrap_or(false);
+    let final_secondary_used = if is_free && secondary.is_none() {
+        None
+    } else {
+        secondary.map(|w| w.used_percent).or(partner_used)
+    };
+    let final_secondary_window = if final_secondary_used.is_some() {
+        secondary.and_then(|w| w.window_minutes).or(Some(300))
+    } else {
+        None
+    };
+    let final_secondary_reset = if final_secondary_used.is_some() {
+        secondary.and_then(|w| w.resets_at).or(partner_reset)
+    } else {
+        None
+    };
+
     Ok(UsageInfo {
         account_id: account.id.clone(),
         plan_type: detected_plan,
-        primary_used_percent: gemini_used,
-        primary_window_minutes: gemini_used.map(|_| 300),
-        primary_resets_at: gemini_reset,
-        secondary_used_percent: partner_used,
-        secondary_window_minutes: partner_window_minutes,
-        secondary_resets_at: partner_reset,
+        primary_used_percent: final_primary_used,
+        primary_window_minutes: final_primary_window,
+        primary_resets_at: final_primary_reset,
+        secondary_used_percent: final_secondary_used,
+        secondary_window_minutes: final_secondary_window,
+        secondary_resets_at: final_secondary_reset,
+        windows: if windows.is_empty() {
+            None
+        } else {
+            Some(windows)
+        },
         has_credits: None,
         unlimited_credits: None,
         credits_balance: None,
@@ -518,48 +550,123 @@ pub async fn get_usage(account: &ProviderStoredAccount) -> Result<UsageInfo> {
     })
 }
 
-fn parse_partner_summary_quota(body: &Value) -> Option<(f64, Option<i64>, i64)> {
-    let groups = body.get("groups").and_then(|g| g.as_array())?;
+fn parse_summary_quota_windows(
+    body: &Value,
+    plan_type: Option<&str>,
+    has_partner_models: bool,
+) -> Vec<UsageWindow> {
+    let Some(groups) = body.get("groups").and_then(|g| g.as_array()) else {
+        return Vec::new();
+    };
+    let is_free = plan_type
+        .map(|p| p.eq_ignore_ascii_case("free"))
+        .unwrap_or(false);
+
+    let mut ranked: Vec<(u8, UsageWindow)> = Vec::new();
     for group in groups {
         let display = group
             .get("displayName")
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let is_partner_group =
+        let is_partner =
             display.contains("claude") || display.contains("gpt") || display.contains("3p");
-        if !is_partner_group {
+        if is_free && is_partner && !has_partner_models {
             continue;
         }
-        let buckets = group.get("buckets").and_then(|b| b.as_array())?;
-        let chosen = buckets
-            .iter()
-            .find(|b| {
-                b.get("window").and_then(|w| w.as_str()) == Some("weekly")
-                    || b.get("bucketId")
-                        .and_then(|id| id.as_str())
-                        .map(|id| id.contains("weekly"))
-                        .unwrap_or(false)
-            })
-            .or_else(|| buckets.first())?;
-
-        let rem = chosen.get("remainingFraction").and_then(|v| v.as_f64())?;
-        let used = ((1.0 - rem.clamp(0.0, 1.0)) * 100.0).round();
-        let reset = chosen
-            .get("resetTime")
-            .and_then(|v| v.as_str())
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|dt| dt.timestamp());
-        let is_weekly = chosen.get("window").and_then(|w| w.as_str()) == Some("weekly")
-            || chosen
+        let Some(buckets) = group.get("buckets").and_then(|b| b.as_array()) else {
+            continue;
+        };
+        for bucket in buckets {
+            let Some(rem) = bucket.get("remainingFraction").and_then(|v| v.as_f64()) else {
+                continue;
+            };
+            let rem_clamped = rem.clamp(0.0, 1.0);
+            let used_percent = ((1.0 - rem_clamped) * 100.0).round();
+            let bucket_id = bucket
                 .get("bucketId")
                 .and_then(|id| id.as_str())
-                .map(|id| id.contains("weekly"))
+                .unwrap_or("");
+            let window_label = bucket
+                .get("window")
+                .and_then(|w| w.as_str())
+                .or_else(|| bucket.get("refreshWindowLabel").and_then(|w| w.as_str()))
+                .unwrap_or("");
+            let is_weekly = window_label.eq_ignore_ascii_case("weekly")
+                || bucket_id.to_ascii_lowercase().contains("weekly");
+            if is_free && !is_weekly {
+                continue;
+            }
+            let has_description = bucket
+                .get("description")
+                .and_then(|v| v.as_str())
+                .map(|s| !s.trim().is_empty())
                 .unwrap_or(false);
-        let mins = if is_weekly { 10080 } else { 300 };
-        return Some((used, reset, mins));
+            let resets_at = if rem_clamped >= 0.9999 && !has_description {
+                None
+            } else {
+                bucket
+                    .get("resetTime")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| dt.timestamp())
+            };
+            let (rank, id, label, window_minutes) = match (is_partner, is_weekly) {
+                (false, true) => (
+                    0u8,
+                    if bucket_id.is_empty() {
+                        "gemini-weekly".to_string()
+                    } else {
+                        bucket_id.to_string()
+                    },
+                    "Gemini (Weekly)".to_string(),
+                    Some(10080),
+                ),
+                (false, false) => (
+                    1u8,
+                    if bucket_id.is_empty() {
+                        "gemini-5h".to_string()
+                    } else {
+                        bucket_id.to_string()
+                    },
+                    "Gemini (5h)".to_string(),
+                    Some(300),
+                ),
+                (true, true) => (
+                    2u8,
+                    if bucket_id.is_empty() {
+                        "3p-weekly".to_string()
+                    } else {
+                        bucket_id.to_string()
+                    },
+                    "Claude & GPT (Weekly)".to_string(),
+                    Some(10080),
+                ),
+                (true, false) => (
+                    3u8,
+                    if bucket_id.is_empty() {
+                        "3p-5h".to_string()
+                    } else {
+                        bucket_id.to_string()
+                    },
+                    "Claude & GPT (5h)".to_string(),
+                    Some(300),
+                ),
+            };
+            ranked.push((
+                rank,
+                UsageWindow {
+                    id,
+                    label,
+                    used_percent,
+                    window_minutes,
+                    resets_at,
+                },
+            ));
+        }
     }
-    None
+    ranked.sort_by_key(|(rank, _)| *rank);
+    ranked.into_iter().map(|(_, w)| w).collect()
 }
 
 fn normalize_antigravity_tier(raw: &str) -> String {
@@ -572,7 +679,7 @@ fn normalize_antigravity_tier(raw: &str) -> String {
         "enterprise".to_string()
     } else if lower.contains("standard") || lower.contains("plus") {
         "standard".to_string()
-    } else if lower.contains("free") {
+    } else if lower.contains("free") || lower.contains("starter") {
         "free".to_string()
     } else {
         raw.to_string()
@@ -624,6 +731,40 @@ fn parse_model_quotas(body: &Value) -> (Option<f64>, Option<i64>, Option<f64>, O
     )
 }
 
+fn collect_cloudcode_warmup_models(body: &Value) -> Vec<String> {
+    let mut ranked: Vec<(u8, String)> = Vec::new();
+    if let Some(models) = body.get("models").and_then(|m| m.as_object()) {
+        for model_id in models.keys() {
+            let lower = model_id.to_ascii_lowercase();
+            if !lower.contains("gemini")
+                || lower.contains("image")
+                || lower.contains("nano")
+                || lower.contains("tts")
+                || lower.contains("audio")
+                || lower.contains("embed")
+            {
+                continue;
+            }
+            let prio = if lower.contains("flash-lite") || lower.contains("flash_lite") {
+                0u8
+            } else if lower.contains("flash") {
+                1u8
+            } else {
+                2u8
+            };
+            ranked.push((prio, model_id.clone()));
+        }
+    }
+    ranked.sort_by_key(|(p, _)| *p);
+    let mut out: Vec<String> = ranked.into_iter().map(|(_, m)| m).collect();
+    for fallback in ["gemini-2.5-flash", "gemini-2.5-flash-lite"] {
+        if !out.iter().any(|m| m == fallback) {
+            out.push(fallback.to_string());
+        }
+    }
+    out
+}
+
 /// Send a minimal warmup request for an Antigravity account.
 pub async fn warmup(account: &ProviderStoredAccount) -> Result<()> {
     let account = sync_account_with_live_if_matching(account);
@@ -659,19 +800,38 @@ pub async fn warmup(account: &ProviderStoredAccount) -> Result<()> {
     }
 
     let load_body: Value = load_resp.json().await.unwrap_or_else(|_| json!({}));
-    let project_id = load_body
+    let Some(project) = load_body
         .get("cloudaicompanionProject")
         .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+    else {
+        anyhow::bail!(
+            "Warm-up unavailable for this Antigravity OAuth client on cloudcode-pa (no project ID returned)"
+        );
+    };
 
-    // Fire a tiny 1-token generateContent request if a project ID is available
-    if let Some(project) = project_id {
+    let models_body = match client
+        .post(format!("{CLOUDCODE_BASE_URL}/v1internal:fetchAvailableModels"))
+        .header("Authorization", format!("Bearer {access_token}"))
+        .header("User-Agent", ANTIGRAVITY_USER_AGENT)
+        .json(&json!({}))
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => r.json::<Value>().await.unwrap_or_else(|_| json!({})),
+        _ => json!({}),
+    };
+    let candidates = collect_cloudcode_warmup_models(&models_body);
+
+    let mut last_err = String::from("Antigravity warm-up failed");
+    let mut saw_429 = false;
+    for model_id in candidates {
         let gen_resp = client
             .post(format!("{CLOUDCODE_BASE_URL}/v1internal:generateContent"))
             .header("Authorization", format!("Bearer {access_token}"))
             .header("User-Agent", ANTIGRAVITY_USER_AGENT)
             .json(&json!({
-                "model": "gemini-2.5-flash",
+                "model": model_id,
                 "project": project,
                 "request": {
                     "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
@@ -682,18 +842,25 @@ pub async fn warmup(account: &ProviderStoredAccount) -> Result<()> {
             .await
             .context("Failed to send Antigravity warm-up request")?;
 
-        if !gen_resp.status().is_success() {
-            let status = gen_resp.status();
-            let err_body = gen_resp.text().await.unwrap_or_default();
-            println!("[Warmup][Antigravity] generateContent status {status}: {err_body}");
-            if status == StatusCode::TOO_MANY_REQUESTS {
-                anyhow::bail!("Gemini quota exhausted (429) — wait for reset");
-            }
-            anyhow::bail!("Antigravity warm-up failed with status {status}");
+        let status = gen_resp.status();
+        if status.is_success() {
+            println!("[Warmup][Antigravity] generateContent succeeded with {model_id}");
+            return Ok(());
+        }
+        let err_body = gen_resp.text().await.unwrap_or_default();
+        println!("[Warmup][Antigravity] {model_id} status {status}: {err_body}");
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            saw_429 = true;
+            last_err = format!("Gemini quota exhausted (429) on {model_id}");
+        } else {
+            last_err = format!("Antigravity warm-up failed with status {status} on {model_id}");
         }
     }
 
-    Ok(())
+    if saw_429 {
+        anyhow::bail!("Gemini quota exhausted (429) — wait for reset");
+    }
+    anyhow::bail!("{last_err}")
 }
 
 // ============================================================================
