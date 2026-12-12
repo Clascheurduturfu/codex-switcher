@@ -61,14 +61,26 @@ pub fn read_live_payload() -> Result<Option<Value>> {
 }
 
 #[cfg(target_os = "macos")]
-fn read_macos_keychain_payload() -> Result<Option<Value>> {
+const ANTIGRAVITY_KEYCHAIN_ACCOUNTS: &[&str] = &["antigravity-unified", "antigravity"];
+
+fn extract_token_expiry(payload: &Value) -> Option<i64> {
+    payload
+        .get("token")
+        .and_then(|t| t.get("expiry"))
+        .and_then(|v| v.as_str())
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.timestamp())
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_keychain_entry(account: &str) -> Result<Option<Value>> {
     let output = Command::new("security")
         .args([
             "find-generic-password",
             "-s",
             "gemini",
             "-a",
-            "antigravity",
+            account,
             "-w",
         ])
         .output()
@@ -97,33 +109,65 @@ fn read_macos_keychain_payload() -> Result<Option<Value>> {
     Ok(Some(parsed))
 }
 
-/// Write an Antigravity OAuth payload into Keychain (macOS), standalone token file, and app_storage.json.
-pub fn write_live_payload(payload: &Value) -> Result<()> {
+#[cfg(target_os = "macos")]
+fn read_macos_keychain_payload() -> Result<Option<Value>> {
+    let mut best: Option<(Value, i64)> = None;
+
+    for &account in ANTIGRAVITY_KEYCHAIN_ACCOUNTS {
+        if let Ok(Some(payload)) = read_macos_keychain_entry(account) {
+            if extract_access_token(&payload).is_none() {
+                continue;
+            }
+            let exp = extract_token_expiry(&payload).unwrap_or(i64::MIN);
+            match &best {
+                None => best = Some((payload, exp)),
+                Some((_, best_exp)) if exp > *best_exp => best = Some((payload, exp)),
+                _ => {}
+            }
+        }
+    }
+
+    Ok(best.map(|(p, _)| p))
+}
+
+#[cfg(target_os = "macos")]
+fn write_macos_keychain_entry(account: &str, payload: &Value) -> Result<()> {
     let serialized =
         serde_json::to_string(payload).context("Failed to serialize Antigravity token payload")?;
+    let encoded = format!(
+        "{GO_KEYRING_BASE64_PREFIX}{}",
+        base64::engine::general_purpose::STANDARD.encode(serialized.as_bytes())
+    );
+    let status = Command::new("security")
+        .args([
+            "add-generic-password",
+            "-U",
+            "-s",
+            "gemini",
+            "-a",
+            account,
+            "-w",
+            &encoded,
+        ])
+        .status()
+        .with_context(|| format!("Failed to update Antigravity macOS Keychain entry ({account})"))?;
+    if !status.success() {
+        anyhow::bail!("macOS Keychain update for Antigravity ({account}) failed");
+    }
+    Ok(())
+}
 
+/// Write an Antigravity OAuth payload into Keychain (macOS), standalone token file, and app_storage.json.
+pub fn write_live_payload(payload: &Value) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
-        let encoded = format!(
-            "{GO_KEYRING_BASE64_PREFIX}{}",
-            base64::engine::general_purpose::STANDARD.encode(serialized.as_bytes())
-        );
-        let status = Command::new("security")
-            .args([
-                "add-generic-password",
-                "-U",
-                "-s",
-                "gemini",
-                "-a",
-                "antigravity",
-                "-w",
-                &encoded,
-            ])
-            .status()
-            .context("Failed to update Antigravity macOS Keychain entry")?;
-        if !status.success() {
-            anyhow::bail!("macOS Keychain update for Antigravity failed");
+        // Write to both "antigravity-unified" (newer Antigravity builds) and legacy "antigravity"
+        let mut unified_payload = payload.clone();
+        if let Some(obj) = unified_payload.as_object_mut() {
+            obj.insert("unified".to_string(), Value::Bool(true));
         }
+        write_macos_keychain_entry("antigravity-unified", &unified_payload)?;
+        write_macos_keychain_entry("antigravity", payload)?;
     }
 
     let path = jetski_token_path()?;
@@ -276,8 +320,72 @@ pub fn sync_active_account_from_live() {
     }
 }
 
+/// If the live Antigravity Keychain/token file currently belongs to `account` and has a fresher
+/// access token, persist it to `antigravity_accounts.json` and return the refreshed account.
+fn sync_account_with_live_if_matching(account: &ProviderStoredAccount) -> ProviderStoredAccount {
+    let Ok(Some(live_payload)) = read_live_payload() else {
+        return account.clone();
+    };
+    let Some(live_email) = live_payload
+        .get("id_token_email")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+    else {
+        return account.clone();
+    };
+    let Some(stored_email) = account
+        .email
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+    else {
+        return account.clone();
+    };
+    if live_email != stored_email {
+        return account.clone();
+    }
+
+    let ProviderCredentials::Antigravity {
+        payload: ref stored_payload,
+    } = account.credentials
+    else {
+        return account.clone();
+    };
+
+    let live_token = extract_access_token(&live_payload);
+    let stored_token = extract_access_token(stored_payload);
+    if live_token.is_none() || live_token == stored_token {
+        return account.clone();
+    }
+
+    let live_exp = extract_token_expiry(&live_payload);
+    let stored_exp = extract_token_expiry(stored_payload);
+    if let (Some(l), Some(s)) = (live_exp, stored_exp) {
+        if l < s {
+            return account.clone();
+        }
+    }
+
+    if let Ok(mut store) = load_provider_accounts(ProviderKind::Antigravity) {
+        if let Some(entry) = store.accounts.iter_mut().find(|a| a.id == account.id) {
+            entry.credentials = ProviderCredentials::Antigravity {
+                payload: live_payload.clone(),
+            };
+            let _ = save_provider_accounts(ProviderKind::Antigravity, &store);
+        }
+    }
+
+    let mut updated = account.clone();
+    updated.credentials = ProviderCredentials::Antigravity {
+        payload: live_payload,
+    };
+    updated
+}
+
 /// Fetch Antigravity quota remaining via Cloud Code Assist internal API.
 pub async fn get_usage(account: &ProviderStoredAccount) -> Result<UsageInfo> {
+    let account = sync_account_with_live_if_matching(account);
     let ProviderCredentials::Antigravity { ref payload } = account.credentials else {
         anyhow::bail!("Invalid credential type for Antigravity");
     };
@@ -351,7 +459,7 @@ pub async fn get_usage(account: &ProviderStoredAccount) -> Result<UsageInfo> {
     if status == StatusCode::UNAUTHORIZED {
         return Ok(UsageInfo::error(
             account.id.clone(),
-            "Access token expired (401). Open Antigravity to refresh token, then re-import."
+            "Access token expired (401). Switch to this account, open Antigravity to refresh, then click refresh."
                 .to_string(),
         ));
     }
@@ -518,6 +626,7 @@ fn parse_model_quotas(body: &Value) -> (Option<f64>, Option<i64>, Option<f64>, O
 
 /// Send a minimal warmup request for an Antigravity account.
 pub async fn warmup(account: &ProviderStoredAccount) -> Result<()> {
+    let account = sync_account_with_live_if_matching(account);
     let ProviderCredentials::Antigravity { ref payload } = account.credentials else {
         anyhow::bail!("Invalid credential type for Antigravity");
     };
